@@ -14,6 +14,9 @@ Cross-platform Antigravity plugin (`rsy-linear`) providing a custom long-horizon
   - Scoped strictly to `rsy-linear-agent` (no global `plugin/hooks.json`).
   - Incrementally scans newly appended `transcript.jsonl` lines from a persisted byte offset, computing token deltas (`max(0, ctx_i - ctx_{i-1}) + output_tokens_i`, where `ctx = input_tokens + cache_read_tokens`) strictly after the latest `*.notes.md` modification or previous reminder.
   - Injects a brief static `systemMessage` reminder once spent tokens exceed `--threshold` (default `40000`) and fails open (`{}`) on I/O or parsing errors so turns are never interrupted.
+- **Global skills** (`plugin/skills/`):
+  - `rsy-test-coverage`: Designing decoupled, thorough unit and integration test suites across boundaries, failure modes, differential invariants, and real integration seams.
+  - `rsy-best-practices`: Compile-time correctness, clean OOP and interface segregation, safe concurrency with compile-time lock guards, atomic state consistency, and disciplined error/resource handling.
 
 ## Repository Structure
 
@@ -34,9 +37,12 @@ Cross-platform Antigravity plugin (`rsy-linear`) providing a custom long-horizon
 │   ├── plugin.json                     # Antigravity plugin manifest
 │   ├── README.md                       # Plugin user documentation
 │   ├── bin/.gitkeep                    # Staging directory for compiled `rsy-linear[.exe]`
-│   └── agents/rsy-linear-agent/
-│       ├── agent.md                    # Agent frontmatter and system prompt
-│       └── hooks.json                  # Agent-scoped PreInvocation hook config
+│   ├── agents/rsy-linear-agent/
+│   │   ├── agent.md                    # Agent frontmatter and system prompt
+│   │   └── hooks.json                  # Agent-scoped PreInvocation hook config
+│   └── skills/
+│       ├── rsy-test-coverage/SKILL.md  # Decoupled unit & integration test coverage skill
+│       └── rsy-best-practices/SKILL.md # OOP, concurrency & compile-time correctness skill
 └── scripts/
     ├── install.ps1                     # Windows release build & install script
     └── install.sh                      # Linux/macOS release build & install script

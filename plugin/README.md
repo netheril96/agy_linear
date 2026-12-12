@@ -20,3 +20,10 @@ An agent-scoped `PreInvocation` hook wired exclusively to `rsy-linear-agent` via
 - Tracks tokens consumed strictly after the latest `*.notes.md` update or previous reminder by incrementally scanning `transcript.jsonl` from a saved byte offset.
 - Persists lightweight per-conversation CBOR state under `$PLUGIN_DATA/notes-reminder/` (falling back to `~/.gemini/antigravity/plugin_data/rsy-linear/notes-reminder/`).
 - Injects a brief reminder when spent tokens exceed the configured threshold (default `40000`) and fails open (`{}`) on any I/O or parsing error so turns are never interrupted.
+
+### Global Skills
+
+Bundled under `skills/` and available globally whenever the plugin is enabled:
+
+- **`rsy-test-coverage`** (`skills/rsy-test-coverage/SKILL.md`): Decoupled unit and integration testing methodology covering pure-core separation, injected nondeterminism, boundary/failure/differential coverage matrices, and real shell/CLI contract testing.
+- **`rsy-best-practices`** (`skills/rsy-best-practices/SKILL.md`): Engineering standards for compile-time correctness (making illegal states unrepresentable), clean OOP and interface segregation, safe concurrency with compile-time lock guards, atomic state transitions, and disciplined error/resource handling.

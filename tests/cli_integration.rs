@@ -457,11 +457,54 @@ fn agent_definition_and_scoped_hooks_json_are_valid() {
         "PreInvocation entry must be flat (no matcher/hooks wrapper)"
     );
     assert_eq!(entry.get("type").and_then(|v| v.as_str()), Some("command"));
-    assert_eq!(
-        entry.get("command").and_then(|v| v.as_str()),
-        Some("cd . && \"../../bin/rsy-linear\" notes-reminder --threshold 40000")
-    );
+    assert_eq!(entry.get("command").and_then(|v| v.as_str()), Some("cd . && \"../../bin/rsy-linear\" notes-reminder --threshold 40000"));
     assert_eq!(entry.get("timeout").and_then(|v| v.as_u64()), Some(10));
+}
+
+#[test]
+fn plugin_skills_have_valid_frontmatter_and_no_bom() {
+    let skills_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("plugin")
+        .join("skills");
+
+    for skill_name in ["rsy-test-coverage", "rsy-best-practices"] {
+        let skill_md_path = skills_dir.join(skill_name).join("SKILL.md");
+        let raw = read_utf8_no_bom(&skill_md_path);
+        let stripped = raw
+            .strip_prefix("---\n")
+            .or_else(|| raw.strip_prefix("---\r\n"))
+            .unwrap_or_else(|| panic!("{} must start with YAML frontmatter", skill_md_path.display()));
+        let (frontmatter, body) = stripped
+            .split_once("\n---\n")
+            .or_else(|| stripped.split_once("\r\n---\r\n"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} must contain closing YAML frontmatter delimiter",
+                    skill_md_path.display()
+                )
+            });
+
+        let expected_name = format!("name: {skill_name}");
+        assert!(
+            frontmatter
+                .lines()
+                .any(|line| line.trim_end() == expected_name),
+            "{} frontmatter must match folder name: {expected_name:?}",
+            skill_md_path.display()
+        );
+        assert!(
+            frontmatter
+                .lines()
+                .any(|line| line.trim_start().starts_with("description:")),
+            "{} frontmatter must declare description",
+            skill_md_path.display()
+        );
+        assert!(
+            !body.trim().is_empty(),
+            "{} body must not be empty",
+            skill_md_path.display()
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
