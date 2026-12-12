@@ -1,0 +1,299 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, UNIX_EPOCH};
+
+use rsy_linear::notes_reminder::{REMINDER_MESSAGE, state};
+use tempfile::TempDir;
+
+const BIN_PATH: &str = env!("CARGO_BIN_EXE_rsy-linear");
+
+fn append_planner_step(
+    path: &Path,
+    created_at: &str,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    output_tokens: u64,
+) {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(
+        file,
+        r#"{{"type":"PLANNER_RESPONSE","created_at":"{created_at}","input_tokens":{input_tokens},"cache_read_tokens":{cache_read_tokens},"output_tokens":{output_tokens}}}"#
+    )
+    .unwrap();
+}
+
+fn run_bin(args: &[&str], stdin_bytes: &[u8], envs: &[(&str, &str)], cwd: Option<&Path>) -> Output {
+    let mut cmd = Command::new(BIN_PATH);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (key, val) in envs {
+        cmd.env(key, val);
+    }
+
+    let mut child = cmd.spawn().unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_bytes).unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn hook_payload(conv_id: &str, transcript: &Path, artifacts: &Path) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "conversationId": conv_id,
+        "transcriptPath": transcript.to_string_lossy(),
+        "artifactDirectoryPath": artifacts.to_string_lossy(),
+        "invocationNum": 1,
+        "initialNumSteps": 0
+    }))
+    .unwrap()
+}
+
+#[test]
+fn under_threshold_emits_empty_json_and_persists_cbor_under_plugin_data() {
+    let tmp = TempDir::new().unwrap();
+    let plugin_data = tmp.path().join("plugin_data");
+    let artifacts = tmp.path().join("artifacts");
+    fs::create_dir_all(&artifacts).unwrap();
+    let transcript = tmp.path().join("transcript.jsonl");
+
+    append_planner_step(&transcript, "2026-01-01T10:00:01Z", 20_000, 0, 500);
+    append_planner_step(&transcript, "2026-01-01T10:00:05Z", 10_000, 20_000, 500);
+
+    let payload = hook_payload("cli-under", &transcript, &artifacts);
+    let plugin_data_str = plugin_data.to_string_lossy().into_owned();
+    let out = run_bin(
+        &["notes-reminder"],
+        &payload,
+        &[("PLUGIN_DATA", &plugin_data_str)],
+        None,
+    );
+
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "{}");
+
+    let cbor_path = plugin_data.join("notes-reminder").join("cli-under.cbor");
+    assert!(cbor_path.is_file());
+    let loaded = state::load_state(&cbor_path).unwrap();
+    assert_eq!(loaded.spent_tokens, 11_000);
+}
+
+#[test]
+fn over_threshold_triggers_debounces_and_resets_after_note_update() {
+    let tmp = TempDir::new().unwrap();
+    let plugin_data = tmp.path().join("plugin_data");
+    let artifacts = tmp.path().join("artifacts");
+    fs::create_dir_all(&artifacts).unwrap();
+    let transcript = tmp.path().join("transcript.jsonl");
+    let plugin_data_str = plugin_data.to_string_lossy().into_owned();
+
+    // Spend > 40k tokens.
+    append_planner_step(&transcript, "2026-01-01T10:00:01Z", 20_000, 0, 500);
+    append_planner_step(&transcript, "2026-01-01T10:00:10Z", 42_000, 20_000, 500);
+
+    let payload = hook_payload("cli-over", &transcript, &artifacts);
+    let out1 = run_bin(
+        &["notes-reminder"],
+        &payload,
+        &[("PLUGIN_DATA", &plugin_data_str)],
+        None,
+    );
+    assert!(out1.status.success());
+    let stdout1 = String::from_utf8(out1.stdout).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(stdout1.trim()).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": REMINDER_MESSAGE
+                    }
+                }
+            ]
+        })
+    );
+
+    // Immediate second run is debounced -> {}.
+    let out2 = run_bin(
+        &["notes-reminder"],
+        &payload,
+        &[("PLUGIN_DATA", &plugin_data_str)],
+        None,
+    );
+    assert!(out2.status.success());
+    assert_eq!(String::from_utf8(out2.stdout).unwrap().trim(), "{}");
+
+    // Spend 30k tokens after reminder (under threshold).
+    append_planner_step(&transcript, "2026-01-01T10:00:20Z", 29_500, 62_000, 500);
+    let out3 = run_bin(
+        &["notes-reminder"],
+        &payload,
+        &[("PLUGIN_DATA", &plugin_data_str)],
+        None,
+    );
+    assert!(out3.status.success());
+    assert_eq!(String::from_utf8(out3.stdout).unwrap().trim(), "{}");
+
+    // Write a *.notes.md file strictly after last_reminded_at_nanos and strictly before Utc::now().
+    let cbor_path = plugin_data.join("notes-reminder").join("cli-over.cbor");
+    let reminded_nanos = state::load_state(&cbor_path)
+        .unwrap()
+        .last_reminded_at_nanos
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+
+    let note_path = artifacts.join("findings.notes.md");
+    let mut note_file = File::create(&note_path).unwrap();
+    note_file.write_all(b"- flushed finding\n").unwrap();
+    let note_mtime_nanos = (reminded_nanos + 1_000_000) as u64;
+    note_file
+        .set_modified(UNIX_EPOCH + Duration::from_nanos(note_mtime_nanos))
+        .unwrap();
+    drop(note_file);
+
+    // Warm hook run sees the new note and resets spent_tokens to 0.
+    let out4 = run_bin(
+        &["notes-reminder"],
+        &payload,
+        &[("PLUGIN_DATA", &plugin_data_str)],
+        None,
+    );
+    assert!(out4.status.success());
+    assert_eq!(String::from_utf8(out4.stdout).unwrap().trim(), "{}");
+    assert_eq!(state::load_state(&cbor_path).unwrap().spent_tokens, 0);
+
+    // Adding 25k after note update stays under 40k (would have been 55k without reset).
+    append_planner_step(&transcript, "2026-01-01T10:00:30Z", 24_500, 91_500, 500);
+    let out5 = run_bin(
+        &["notes-reminder"],
+        &payload,
+        &[("PLUGIN_DATA", &plugin_data_str)],
+        None,
+    );
+    assert!(out5.status.success());
+    assert_eq!(String::from_utf8(out5.stdout).unwrap().trim(), "{}");
+    assert_eq!(state::load_state(&cbor_path).unwrap().spent_tokens, 25_000);
+}
+
+#[test]
+fn threshold_and_state_dir_flags_override_defaults_and_plugin_data() {
+    let tmp = TempDir::new().unwrap();
+    let plugin_data = tmp.path().join("plugin_data");
+    let custom_state_dir = tmp.path().join("custom_state");
+    let artifacts = tmp.path().join("artifacts");
+    fs::create_dir_all(&artifacts).unwrap();
+    let transcript = tmp.path().join("transcript.jsonl");
+
+    // 6,000 spent tokens: below default 40,000, above custom --threshold 5000.
+    append_planner_step(&transcript, "2026-01-01T10:00:01Z", 20_000, 0, 0);
+    append_planner_step(&transcript, "2026-01-01T10:00:05Z", 5_500, 20_000, 500);
+
+    let payload = hook_payload("cli-flags", &transcript, &artifacts);
+    let plugin_data_str = plugin_data.to_string_lossy().into_owned();
+    let custom_state_str = custom_state_dir.to_string_lossy().into_owned();
+    let out = run_bin(
+        &[
+            "notes-reminder",
+            "--threshold",
+            "5000",
+            "--state-dir",
+            &custom_state_str,
+        ],
+        &payload,
+        &[("PLUGIN_DATA", &plugin_data_str)],
+        None,
+    );
+
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(
+        parsed["injectSteps"][0]["systemMessage"]["systemMessage"],
+        REMINDER_MESSAGE
+    );
+
+    assert!(custom_state_dir.join("cli-flags.cbor").is_file());
+    assert!(!plugin_data.exists());
+}
+
+#[test]
+fn empty_plugin_data_falls_back_to_home_dir_and_never_writes_to_cwd() {
+    let tmp = TempDir::new().unwrap();
+    let temp_home = tmp.path().join("home");
+    let temp_cwd = tmp.path().join("cwd");
+    let artifacts = tmp.path().join("artifacts");
+    fs::create_dir_all(&temp_home).unwrap();
+    fs::create_dir_all(&temp_cwd).unwrap();
+    fs::create_dir_all(&artifacts).unwrap();
+    let transcript = tmp.path().join("transcript.jsonl");
+
+    append_planner_step(&transcript, "2026-01-01T10:00:01Z", 20_000, 0, 250);
+
+    let payload = hook_payload("cli-empty-env", &transcript, &artifacts);
+    let home_str = temp_home.to_string_lossy().into_owned();
+    let out = run_bin(
+        &["notes-reminder"],
+        &payload,
+        &[
+            ("PLUGIN_DATA", ""),
+            ("HOME", &home_str),
+            ("USERPROFILE", &home_str),
+        ],
+        Some(&temp_cwd),
+    );
+
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "{}");
+
+    let expected_cbor = temp_home
+        .join(".gemini")
+        .join("antigravity")
+        .join("plugin_data")
+        .join("rsy-linear")
+        .join("notes-reminder")
+        .join("cli-empty-env.cbor");
+    assert!(expected_cbor.is_file());
+
+    // Confirm nothing was created in CWD.
+    assert_eq!(fs::read_dir(&temp_cwd).unwrap().count(), 0);
+}
+
+#[test]
+fn fails_open_on_empty_invalid_json_and_missing_transcript() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let state_dir_str = state_dir.to_string_lossy().into_owned();
+    let args = ["notes-reminder", "--state-dir", &state_dir_str];
+
+    // Empty stdin.
+    let empty_out = run_bin(&args, b"", &[], None);
+    assert!(empty_out.status.success());
+    assert_eq!(String::from_utf8(empty_out.stdout).unwrap().trim(), "{}");
+
+    // Malformed JSON stdin.
+    let bad_json_out = run_bin(&args, b"{not valid json", &[], None);
+    assert!(bad_json_out.status.success());
+    assert_eq!(String::from_utf8(bad_json_out.stdout).unwrap().trim(), "{}");
+
+    // Missing transcript file.
+    let missing_payload = hook_payload(
+        "missing-conv",
+        &tmp.path().join("does-not-exist.jsonl"),
+        &tmp.path().join("no-artifacts"),
+    );
+    let missing_out = run_bin(&args, &missing_payload, &[], None);
+    assert!(missing_out.status.success());
+    assert_eq!(String::from_utf8(missing_out.stdout).unwrap().trim(), "{}");
+}

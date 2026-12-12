@@ -1,12 +1,15 @@
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-
-const DEFAULT_THRESHOLD: u64 = 40_000;
+use rsy_linear::notes_reminder::{Config, DEFAULT_THRESHOLD, run_from_reader};
 
 #[derive(Debug, Parser, PartialEq, Eq)]
-#[command(name = "rsy-linear", version, about = "CLI helpers and hooks for the rsy-linear plugin")]
+#[command(
+    name = "rsy-linear",
+    version,
+    about = "CLI helpers and hooks for the rsy-linear plugin"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -29,21 +32,37 @@ struct NotesReminderArgs {
     state_dir: Option<PathBuf>,
 }
 
-fn run_notes_reminder(args: &NotesReminderArgs, out: &mut impl Write) -> io::Result<()> {
-    let _ = (args.threshold, &args.state_dir);
-    writeln!(out, "{{}}")
+fn run_notes_reminder(
+    args: &NotesReminderArgs,
+    input: impl Read,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let config = Config {
+        threshold: args.threshold,
+        state_dir_override: args.state_dir.clone(),
+    };
+    let output = run_from_reader(input, &config);
+    let json = match serde_json::to_string(&output) {
+        Ok(serialized) => serialized,
+        Err(err) => {
+            eprintln!("rsy-linear notes-reminder: failed to serialize output: {err}");
+            "{}".to_owned()
+        }
+    };
+    writeln!(out, "{json}")
 }
 
-fn run(cli: &Cli, out: &mut impl Write) -> io::Result<()> {
+fn run(cli: &Cli, input: impl Read, out: &mut impl Write) -> io::Result<()> {
     match &cli.command {
-        Commands::NotesReminder(args) => run_notes_reminder(args, out),
+        Commands::NotesReminder(args) => run_notes_reminder(args, input, out),
     }
 }
 
 fn main() {
     let cli = Cli::parse();
+    let stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
-    if let Err(err) = run(&cli, &mut stdout) {
+    if let Err(err) = run(&cli, stdin, &mut stdout) {
         eprintln!("rsy-linear: failed to write output: {err}");
     }
 }
@@ -89,6 +108,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_equals_flag_syntax() {
+        let cli = Cli::try_parse_from([
+            "rsy-linear",
+            "notes-reminder",
+            "--threshold=12345",
+            "--state-dir=/tmp/eq-state",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli,
+            Cli {
+                command: Commands::NotesReminder(NotesReminderArgs {
+                    threshold: 12_345,
+                    state_dir: Some(PathBuf::from("/tmp/eq-state")),
+                }),
+            }
+        );
+    }
+
+    #[test]
     fn parses_zero_threshold() {
         let cli = Cli::try_parse_from(["rsy-linear", "notes-reminder", "--threshold", "0"])
             .unwrap();
@@ -116,10 +155,10 @@ mod tests {
     }
 
     #[test]
-    fn stub_handler_emits_empty_json_object() {
+    fn handler_fails_open_with_empty_json_on_empty_stdin() {
         let cli = Cli::try_parse_from(["rsy-linear", "notes-reminder"]).unwrap();
         let mut buf = Vec::new();
-        run(&cli, &mut buf).unwrap();
+        run(&cli, &b""[..], &mut buf).unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "{}\n");
     }
 }
