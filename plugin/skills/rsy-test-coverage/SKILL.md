@@ -5,10 +5,11 @@ description: Use when writing, auditing, or reviewing unit and integration tests
 
 # Decoupled, Thorough Test Coverage
 
-Write tests that prove behavioral contracts across normal, boundary, and failure paths while remaining decoupled from internal implementation details and host environment state.
+Design for an **`O(N + M)` testing strategy** instead of `O(N * M)` combinatorial integration matrices: test each unit's cases thoroughly in isolation against explicit contracts, verify the wiring seam with focused integration tests, and let the correctness of their combination follow by deduction.
 
 ## 1. Design for Decoupled Testability First
 
+- **Decompose for `O(N + M)` verification**: Factor orthogonal responsibilities behind clear, narrow contracts so unit A's `N` cases and unit B's `M` cases can each be verified independently, without multiplying combinations end-to-end.
 - **Pure core, thin imperative shell**: Keep deterministic logic (parsing, state transitions, validation, path/time math, policy decisions) in pure functions separate from filesystem I/O, environment reads, wall clocks, and subprocess orchestration.
 - **Inject nondeterminism explicitly**: Pass clocks (`now`), environment values, PRNG seeds, and `Read`/`Write` streams (or narrow trait seams) as arguments. Never mutate process-global state (`env::set_var`, real CWD, real `$HOME`) inside parallel unit tests.
 - **Test contracts, not internals**: Assert outputs, persisted state, and observable side effects. Avoid mocking modules you own when an in-memory fake or isolated temporary directory (`TempDir`) tests the real contract faster and more faithfully.

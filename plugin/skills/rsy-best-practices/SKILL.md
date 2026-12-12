@@ -17,7 +17,7 @@ Prioritize designs where the compiler enforces invariants, interfaces stay narro
 
 ## 2. Clean OOP, Modularity & Encapsulation
 
-- **Interface segregation**: Keep interfaces and traits small and role-focused around what each caller actually needs. Avoid wide "god" interfaces that force implementers to stub unused methods or couple consumers to unrelated capabilities.
+- **Narrow interfaces at real seams (ISP)**: Program against small, role-focused interfaces or traits at genuine boundaries—external I/O, multiple implementations, or decoupled testing seams—rather than coupling callers to concrete collaborators or wide "god" interfaces. Avoid gratuitous 1-to-1 wrapper interfaces for trivial single-implementation helpers or pure value/data types.
 - **Composition over inheritance**: Assemble behavior from small, single-responsibility components and narrow interfaces. Reserve inheritance strictly for genuine Liskov-substitutable "is-a" relationships.
 - **Protected invariants & minimal public surface**: Keep coupled fields private behind invariant-preserving methods rather than exposing raw mutable internals; expose the smallest API surface required.
 - **Dependency inversion at boundaries**: Depend on narrow, domain-owned abstractions or plain value inputs in core logic instead of concrete databases, filesystems, clocks, networks, or global singletons.
