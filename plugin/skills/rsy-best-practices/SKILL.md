@@ -1,11 +1,6 @@
 ---
 name: rsy-best-practices
-description: >-
-  Engineering standards for compile-time correctness, clean OOP and interface
-  segregation, safe concurrency with compile-time lock guards, atomic state
-  consistency, and disciplined error/resource handling. Use when designing
-  architectures, implementing non-trivial code, refactoring, or conducting
-  code reviews.
+description: Use when designing, implementing, refactoring, or reviewing non-trivial code for correctness, OOP, and concurrency.
 ---
 
 # Engineering Best Practices

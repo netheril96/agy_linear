@@ -1,10 +1,6 @@
 ---
 name: rsy-fast-research
-description: >-
-  Delegates focused codebase or technical research to an rsy-linear-agent
-  subagent with strict workspace hygiene (read-only by default, or temporary
-  mutations isolated in a separate rollbackable commit). Use when you need fast,
-  thorough research without a full multi-agent verification loop.
+description: Use for fast, focused codebase or technical research delegated to an rsy-linear-agent subagent.
 ---
 
 # Fast Research (`rsy-fast-research`)

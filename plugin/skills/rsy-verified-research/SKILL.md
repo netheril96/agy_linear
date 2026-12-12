@@ -1,11 +1,6 @@
 ---
 name: rsy-verified-research
-description: >-
-  Conducts high-confidence research using an rsy-linear-agent researcher
-  paired with an independent rsy-linear-agent reviewer in a convergence loop,
-  with strict workspace hygiene (read-only or rollbackable separate commit).
-  Use for critical investigations, security/architecture audits, or tricky root
-  cause analyses where unverified claims are costly.
+description: Use for high-stakes codebase or technical research requiring an independent rsy-linear-agent verification loop.
 ---
 
 # Verified Research (`rsy-verified-research`)

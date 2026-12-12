@@ -1,10 +1,6 @@
 ---
 name: rsy-impl
-description: >-
-  Orchestrates implementation using a dedicated developer subagent and a
-  separate rsy-linear-agent reviewer subagent, with the coordinator judging
-  review findings and looping fixes until convergence. Use when executing an
-  approved plan or implementing non-trivial code changes with independent review.
+description: Use when implementing a plan or non-trivial change with a dual-agent developer and reviewer loop.
 ---
 
 # Dual-Agent Implementation & Review Loop (`rsy-impl`)

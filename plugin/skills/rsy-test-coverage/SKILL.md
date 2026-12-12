@@ -1,10 +1,6 @@
 ---
 name: rsy-test-coverage
-description: >-
-  Guides designing decoupled, thorough unit and integration test suites that
-  cover boundaries, edge cases, failure modes, and real integration seams
-  without brittle mocks. Use when writing tests, auditing test coverage,
-  refactoring code for testability, or reviewing changes for missing test cases.
+description: Use when writing, auditing, or reviewing unit and integration tests for decoupled, thorough coverage.
 ---
 
 # Decoupled, Thorough Test Coverage

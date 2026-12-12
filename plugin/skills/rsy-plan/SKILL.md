@@ -1,12 +1,6 @@
 ---
 name: rsy-plan
-description: >-
-  Writes implementation plans aligned with rsy-best-practices and
-  rsy-test-coverage (with upfront Requirements, goals/non-goals, unsupported
-  fail-fast cases, and threat model), then iterates with an rsy-linear-agent
-  reviewer until convergence and surfaces any unresolved disagreements for
-  user review. Use when planning non-trivial features, refactors, or
-  architectural changes.
+description: Use when writing a reviewed implementation plan for a non-trivial feature, refactor, or architecture change.
 ---
 
 # Reviewed Implementation Planning (`rsy-plan`)
