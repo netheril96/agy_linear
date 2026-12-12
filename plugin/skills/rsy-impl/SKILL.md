@@ -29,6 +29,7 @@ For each planned commit or logical slice (each independently buildable and testa
    - Keep git commit authority with the coordinator (unless explicitly delegated) so changes are reviewed before committing.
 2. **Assign audit to `rsy-linear-agent` Reviewer**:
    - Provide the exact changed/added files, the slice scope, and the Developer's verification summary.
+   - Explicitly instruct the Reviewer **not** to run build, test, or lint commands—assume the Developer has already run and verified them, and spend review effort purely on reading and auditing the code and tests.
    - Ask the Reviewer to evaluate:
      1. **Plan adherence** (matches requirements/plan without scope creep)
      2. **Correctness & edge cases**
