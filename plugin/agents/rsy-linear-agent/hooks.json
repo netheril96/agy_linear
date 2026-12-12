@@ -1,0 +1,12 @@
+{
+  "notes-reminder": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"../../bin/rsy-linear\" notes-reminder --threshold 40000",
+        "timeout": 10
+      }
+    ]
+  }
+}

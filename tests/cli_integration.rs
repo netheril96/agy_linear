@@ -372,3 +372,88 @@ fn plugin_manifest_readme_and_staging_dir_are_valid() {
     // No root plugin/hooks.json: hooks remain strictly agent-scoped.
     assert!(!plugin_dir.join("hooks.json").exists());
 }
+
+#[test]
+fn agent_definition_and_scoped_hooks_json_are_valid() {
+    let agent_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("plugin")
+        .join("agents")
+        .join("rsy-linear-agent");
+
+    // Validate agent.md (UTF-8 without BOM, YAML frontmatter + prompt body).
+    let agent_md = read_utf8_no_bom(&agent_dir.join("agent.md"));
+    let stripped = agent_md
+        .strip_prefix("---\n")
+        .or_else(|| agent_md.strip_prefix("---\r\n"))
+        .expect("agent.md must start with YAML frontmatter delimiter");
+    let (frontmatter, body) = stripped
+        .split_once("\n---\n")
+        .or_else(|| stripped.split_once("\r\n---\r\n"))
+        .expect("agent.md must contain closing YAML frontmatter delimiter");
+
+    for required_line in [
+        "name: rsy-linear-agent",
+        "mainAgent: true",
+        "subagent: true",
+        "model: inherit",
+        "inheritMcp: true",
+        "inheritCustomizations: true",
+        "  - read_file",
+        "  - write_file",
+        "  - edit_file",
+        "  - run_command",
+        "  - manage_task",
+        "  - search_web",
+        "  - schedule",
+        "  - generate_image",
+        "hooks:",
+        "  - hooks.json",
+    ] {
+        assert!(
+            frontmatter.lines().any(|line| line.trim_end() == required_line),
+            "agent.md frontmatter missing line: {required_line:?}"
+        );
+    }
+    assert!(
+        !frontmatter.contains("commandExecutionPolicy:"),
+        "agent.md frontmatter must not set commandExecutionPolicy"
+    );
+
+    assert!(!body.trim().is_empty(), "agent.md body must not be empty");
+    assert!(body.contains("*.notes.md"));
+    assert!(body.contains("ArtifactMetadata"));
+    assert!(body.contains("relevant"));
+    assert!(body.to_ascii_lowercase().contains("unflushed"));
+
+    // Validate hooks.json (UTF-8 without BOM, flat PreInvocation array).
+    let hooks_raw = read_utf8_no_bom(&agent_dir.join("hooks.json"));
+    let hooks_json: serde_json::Value = serde_json::from_str(&hooks_raw).unwrap();
+    let hook_group = hooks_json
+        .get("notes-reminder")
+        .and_then(|v| v.as_object())
+        .expect("hooks.json must define notes-reminder group");
+
+    assert_eq!(
+        hook_group.get("enabled").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let pre_invocation = hook_group
+        .get("PreInvocation")
+        .and_then(|v| v.as_array())
+        .expect("notes-reminder.PreInvocation must be an array");
+    assert_eq!(pre_invocation.len(), 1);
+
+    let entry = pre_invocation[0]
+        .as_object()
+        .expect("PreInvocation entry must be an object");
+    assert!(
+        !entry.contains_key("matcher") && !entry.contains_key("hooks"),
+        "PreInvocation entry must be flat (no matcher/hooks wrapper)"
+    );
+    assert_eq!(entry.get("type").and_then(|v| v.as_str()), Some("command"));
+    assert_eq!(
+        entry.get("command").and_then(|v| v.as_str()),
+        Some("\"../../bin/rsy-linear\" notes-reminder --threshold 40000")
+    );
+    assert_eq!(entry.get("timeout").and_then(|v| v.as_u64()), Some(10));
+}
