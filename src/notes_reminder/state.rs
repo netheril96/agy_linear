@@ -1,5 +1,54 @@
+use std::borrow::Cow;
 use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+
+pub const STATE_VERSION: u32 = 1;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationState {
+    pub version: u32,
+    pub conversation_id: String,
+    pub transcript_path: String,
+    pub transcript_offset: u64,
+    pub last_processed_ts_nanos: Option<i64>,
+    pub baseline_ts_nanos: Option<i64>,
+    pub baseline_offset: Option<u64>,
+    pub last_seen_note_mtime_nanos: Option<i64>,
+    pub last_reminded_at_nanos: Option<i64>,
+    pub prev_ctx: Option<u64>,
+    pub spent_tokens: u64,
+}
+
+impl ConversationState {
+    pub fn fresh(
+        conversation_id: impl Into<String>,
+        transcript_path: impl Into<String>,
+    ) -> Self {
+        Self {
+            version: STATE_VERSION,
+            conversation_id: conversation_id.into(),
+            transcript_path: transcript_path.into(),
+            transcript_offset: 0,
+            last_processed_ts_nanos: None,
+            baseline_ts_nanos: None,
+            baseline_offset: None,
+            last_seen_note_mtime_nanos: None,
+            last_reminded_at_nanos: None,
+            prev_ctx: None,
+            spent_tokens: 0,
+        }
+    }
+}
 
 const MAX_VERBATIM_KEY_LEN: usize = 80;
 const MAX_SANITIZED_PREFIX_LEN: usize = 48;
@@ -154,6 +203,89 @@ pub fn resolve_state_file_path(state_dir: &Path, conv_key: &str) -> PathBuf {
     state_dir.join(format!("{conv_key}.cbor"))
 }
 
+/// Loads a persisted `ConversationState` from CBOR.
+///
+/// Returns `None` if the file is missing, unreadable, contains corrupt CBOR, or has a
+/// schema version other than [`STATE_VERSION`].
+pub fn load_state(path: &Path) -> Option<ConversationState> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let state: ConversationState = ciborium::from_reader(reader).ok()?;
+    if state.version != STATE_VERSION {
+        return None;
+    }
+    Some(state)
+}
+
+/// Atomically persists `state` as CBOR at `path` using a unique sibling temporary file
+/// and a short retry loop on transient rename errors.
+pub fn save_state_atomic(path: &Path, state: &ConversationState) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create state directory {}", parent.display()))?;
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(Cow::Borrowed("state"));
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"));
+
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .with_context(|| format!("failed to create temp state file {}", tmp_path.display()))?;
+
+    let write_result = (|| -> anyhow::Result<()> {
+        let mut writer = BufWriter::new(file);
+        ciborium::into_writer(state, &mut writer)
+            .with_context(|| format!("failed to serialize state to {}", tmp_path.display()))?;
+        writer
+            .flush()
+            .with_context(|| format!("failed to flush temp state file {}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    const RETRY_BACKOFFS_MS: &[u64] = &[5, 10];
+    let mut last_err = None;
+    for attempt in 0..=RETRY_BACKOFFS_MS.len() {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if let Some(&backoff_ms) = RETRY_BACKOFFS_MS.get(attempt) {
+                    thread::sleep(Duration::from_millis(backoff_ms));
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_path);
+    let err = last_err.unwrap_or_else(|| io::Error::other("rename failed"));
+    Err(err).with_context(|| {
+        format!(
+            "failed to rename temp state file {} to {}",
+            tmp_path.display(),
+            path.display()
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +437,103 @@ mod tests {
             resolve_state_file_path(dir, "conv-1234"),
             dir.join("conv-1234.cbor")
         );
+    }
+
+    #[test]
+    fn sanitizes_unicode_ids_and_reserved_name_with_separator() {
+        let uni_a = sanitize_conversation_key(Some("会话A"), None).unwrap();
+        let uni_b = sanitize_conversation_key(Some("会话B"), None).unwrap();
+        assert_safe_key(&uni_a);
+        assert_safe_key(&uni_b);
+        assert_ne!(uni_a, uni_b);
+
+        let con_slash = sanitize_conversation_key(Some("CON/"), None).unwrap();
+        assert_safe_key(&con_slash);
+        assert!(
+            con_slash.starts_with("conv-"),
+            "expected CON/ to fall back to conv- prefix, got {con_slash:?}"
+        );
+    }
+
+    #[test]
+    fn cbor_round_trip_fresh_populated_and_overwrite_without_leftover_tmp() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("nested").join("notes-reminder");
+        let path = resolve_state_file_path(&state_dir, "conv-1");
+
+        // Fresh state with all optional fields None.
+        let fresh = ConversationState::fresh("conv-1", "/logs/transcript.jsonl");
+        save_state_atomic(&path, &fresh).unwrap();
+        assert_eq!(load_state(&path), Some(fresh));
+
+        // Overwrite with fully populated state.
+        let populated = ConversationState {
+            version: STATE_VERSION,
+            conversation_id: "conv-1".to_owned(),
+            transcript_path: "/logs/transcript.jsonl".to_owned(),
+            transcript_offset: 8_192,
+            last_processed_ts_nanos: Some(1_700_000_010_000_000_000),
+            baseline_ts_nanos: Some(1_700_000_005_000_000_000),
+            baseline_offset: Some(4_096),
+            last_seen_note_mtime_nanos: Some(1_700_000_005_000_000_000),
+            last_reminded_at_nanos: Some(1_700_000_002_000_000_000),
+            prev_ctx: Some(120_000),
+            spent_tokens: 18_500,
+        };
+        save_state_atomic(&path, &populated).unwrap();
+        assert_eq!(load_state(&path), Some(populated));
+
+        // Verify no leftover .tmp files remain in state_dir.
+        let entries: Vec<_> = fs::read_dir(&state_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["conv-1.cbor".to_owned()]);
+    }
+
+    #[test]
+    fn isolates_different_conversations_in_same_state_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let key_a = sanitize_conversation_key(Some("conv-alpha"), None).unwrap();
+        let key_b = sanitize_conversation_key(Some("conv-beta"), None).unwrap();
+        let path_a = resolve_state_file_path(tmp.path(), &key_a);
+        let path_b = resolve_state_file_path(tmp.path(), &key_b);
+
+        let mut state_a = ConversationState::fresh("conv-alpha", "/a/transcript.jsonl");
+        state_a.spent_tokens = 12_000;
+        let mut state_b = ConversationState::fresh("conv-beta", "/b/transcript.jsonl");
+        state_b.spent_tokens = 39_500;
+
+        save_state_atomic(&path_a, &state_a).unwrap();
+        save_state_atomic(&path_b, &state_b).unwrap();
+
+        assert_eq!(load_state(&path_a), Some(state_a));
+        assert_eq!(load_state(&path_b), Some(state_b));
+    }
+
+    #[test]
+    fn load_state_handles_missing_corrupt_and_version_mismatch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // Missing file -> None.
+        let missing = resolve_state_file_path(tmp.path(), "missing");
+        assert_eq!(load_state(&missing), None);
+
+        // Corrupt/truncated bytes -> None.
+        let corrupt = resolve_state_file_path(tmp.path(), "corrupt");
+        fs::write(&corrupt, b"\xff\xfe\x00not valid cbor").unwrap();
+        assert_eq!(load_state(&corrupt), None);
+
+        // Empty file -> None.
+        let empty = resolve_state_file_path(tmp.path(), "empty");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(load_state(&empty), None);
+
+        // Version mismatch -> None.
+        let wrong_version = resolve_state_file_path(tmp.path(), "wrong-version");
+        let mut stale = ConversationState::fresh("wrong-version", "/logs/t.jsonl");
+        stale.version = 999;
+        save_state_atomic(&wrong_version, &stale).unwrap();
+        assert_eq!(load_state(&wrong_version), None);
     }
 }
