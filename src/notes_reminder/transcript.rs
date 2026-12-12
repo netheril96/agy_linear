@@ -958,4 +958,424 @@ mod tests {
         assert_eq!(state.prev_ctx, Some(50_000));
         assert_eq!(state.spent_tokens, 0);
     }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: u64) -> u64 {
+            self.next_u64() % upper
+        }
+    }
+
+    fn fmt_rfc3339_secs(epoch_secs: i64) -> String {
+        DateTime::from_timestamp(epoch_secs, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    fn build_step_line(
+        rng: &mut SplitMix64,
+        clock_secs: i64,
+        current_ctx: &mut u64,
+        kind: u64,
+    ) -> Vec<u8> {
+        let ts_str = fmt_rfc3339_secs(clock_secs);
+        let eol = if rng.gen_range(4) == 0 { "\r\n" } else { "\n" };
+
+        match kind {
+            // Normal growth with mixed input + cache_read tokens.
+            0 => {
+                let delta = 500 + rng.gen_range(14_500);
+                *current_ctx = (*current_ctx).max(20_000).saturating_add(delta);
+                let cache = if *current_ctx > 1_000 {
+                    rng.gen_range(*current_ctx - 500)
+                } else {
+                    0
+                };
+                let input = *current_ctx - cache;
+                let output = 100 + rng.gen_range(2_000);
+                format!("{}{eol}", planner_line(&ts_str, input, cache, output)).into_bytes()
+            }
+            // Prompt cache miss (cache_read = 0, input = full ctx).
+            1 => {
+                let delta = 500 + rng.gen_range(8_000);
+                *current_ctx = (*current_ctx).max(20_000).saturating_add(delta);
+                let output = 100 + rng.gen_range(1_500);
+                format!("{}{eol}", planner_line(&ts_str, *current_ctx, 0, output)).into_bytes()
+            }
+            // Compaction drop (ctx shrinks sharply, cache = 0).
+            2 => {
+                *current_ctx = 15_000 + rng.gen_range(20_000);
+                let output = 200 + rng.gen_range(1_000);
+                format!("{}{eol}", planner_line(&ts_str, *current_ctx, 0, output)).into_bytes()
+            }
+            // Zero-context ERROR / CANCELED step (either null or 0 fields).
+            3 => {
+                if rng.gen_range(2) == 0 {
+                    format!(
+                        r#"{{"type":"PLANNER_RESPONSE","status":"CANCELED","created_at":"{ts_str}","input_tokens":null,"cache_read_tokens":null,"output_tokens":null}}{eol}"#
+                    )
+                    .into_bytes()
+                } else {
+                    let output = rng.gen_range(100);
+                    format!(
+                        r#"{{"type":"PLANNER_RESPONSE","status":"ERROR","created_at":"{ts_str}","input_tokens":0,"cache_read_tokens":0,"output_tokens":{output}}}{eol}"#
+                    )
+                    .into_bytes()
+                }
+            }
+            // Non-PLANNER_RESPONSE / malformed / raw non-UTF8 noise line.
+            _ => match rng.gen_range(3) {
+                0 => {
+                    let mut raw = Vec::new();
+                    raw.extend_from_slice(br#"{"type":"GENERIC","payload":""#);
+                    raw.extend_from_slice(&[0xFF, 0xFE, 0x80]);
+                    raw.extend_from_slice(format!(r#""}}{eol}"#).as_bytes());
+                    raw
+                }
+                1 => format!("{{malformed json line {clock_secs}{eol}").into_bytes(),
+                _ => format!(
+                    r#"{{"type":"USER_INPUT","created_at":"{ts_str}","input_tokens":99999}}{eol}"#
+                )
+                .into_bytes(),
+            },
+        }
+    }
+
+    #[test]
+    fn differential_incremental_matches_full_rescan_across_seeded_traces() {
+        const NUM_SEEDS: u64 = 40;
+        const STEPS_PER_SEED: usize = 60;
+        const THRESHOLD: u64 = 40_000;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut reminders_fired = 0usize;
+        let mut truncations = 0usize;
+        let mut note_deletes = 0usize;
+        let mut partial_lines = 0usize;
+
+        for seed in 0..NUM_SEEDS {
+            let mut rng = SplitMix64::new(0x5eed_cafe_0000_0000 ^ seed);
+            let transcript = tmp.path().join(format!("diff_{seed}.jsonl"));
+            std::fs::write(&transcript, b"").unwrap();
+
+            let mut inc_state =
+                ConversationState::fresh(format!("diff-{seed}"), transcript.to_string_lossy());
+            let mut clock_secs: i64 = 1_797_069_600; // 2026-12-12T10:00:00Z
+            let mut current_ctx: u64 = 25_000;
+            let mut note_mtimes: Vec<i64> = Vec::new();
+            let mut committed_offsets: Vec<usize> = vec![0];
+            let mut file_bytes: Vec<u8> = Vec::new();
+            let mut pending_partial = false;
+
+            for step_idx in 0..STEPS_PER_SEED {
+                if pending_partial {
+                    match rng.gen_range(10) {
+                        // Complete the pending partial line with '\n'.
+                        0..=5 => {
+                            append_bytes(&transcript, b"\n");
+                            file_bytes.push(b'\n');
+                            committed_offsets.push(file_bytes.len());
+                            pending_partial = false;
+                        }
+                        // Advance note while partial line is still in flight (strictly after partial's ts).
+                        6..=7 => {
+                            clock_secs += 1 + rng.gen_range(2) as i64;
+                            let note_ts =
+                                clock_secs * 1_000_000_000 + (rng.gen_range(400) as i64) * 1_000_000;
+                            note_mtimes.push(note_ts);
+                        }
+                        // Leave partial line unfinished for another invocation (no-op).
+                        _ => {}
+                    }
+                } else {
+                    match rng.gen_range(100) {
+                        // Normal step (30%)
+                        0..=29 => {
+                            clock_secs += 1 + rng.gen_range(3) as i64;
+                            let line = build_step_line(&mut rng, clock_secs, &mut current_ctx, 0);
+                            append_bytes(&transcript, &line);
+                            file_bytes.extend_from_slice(&line);
+                            committed_offsets.push(file_bytes.len());
+                        }
+                        // Cache miss (10%)
+                        30..=39 => {
+                            clock_secs += 1 + rng.gen_range(2) as i64;
+                            let line = build_step_line(&mut rng, clock_secs, &mut current_ctx, 1);
+                            append_bytes(&transcript, &line);
+                            file_bytes.extend_from_slice(&line);
+                            committed_offsets.push(file_bytes.len());
+                        }
+                        // Compaction drop (8%)
+                        40..=47 => {
+                            clock_secs += 1 + rng.gen_range(2) as i64;
+                            let line = build_step_line(&mut rng, clock_secs, &mut current_ctx, 2);
+                            append_bytes(&transcript, &line);
+                            file_bytes.extend_from_slice(&line);
+                            committed_offsets.push(file_bytes.len());
+                        }
+                        // Zero-context ERROR / CANCELED step (8%)
+                        48..=55 => {
+                            clock_secs += 1 + rng.gen_range(2) as i64;
+                            let line = build_step_line(&mut rng, clock_secs, &mut current_ctx, 3);
+                            append_bytes(&transcript, &line);
+                            file_bytes.extend_from_slice(&line);
+                            committed_offsets.push(file_bytes.len());
+                        }
+                        // Noise line: GENERIC non-UTF8, malformed JSON, USER_INPUT (10%)
+                        56..=65 => {
+                            clock_secs += 1;
+                            let line = build_step_line(&mut rng, clock_secs, &mut current_ctx, 4);
+                            append_bytes(&transcript, &line);
+                            file_bytes.extend_from_slice(&line);
+                            committed_offsets.push(file_bytes.len());
+                        }
+                        // Partial trailing line without '\n' (10%)
+                        66..=75 => {
+                            clock_secs += 1 + rng.gen_range(2) as i64;
+                            let mut line =
+                                build_step_line(&mut rng, clock_secs, &mut current_ctx, 0);
+                            while line.ends_with(b"\n") || line.ends_with(b"\r") {
+                                line.pop();
+                            }
+                            append_bytes(&transcript, &line);
+                            file_bytes.extend_from_slice(&line);
+                            pending_partial = true;
+                            partial_lines += 1;
+                        }
+                        // Note create/update strictly after all prior steps (10%)
+                        76..=85 => {
+                            clock_secs += 1 + rng.gen_range(2) as i64;
+                            let note_ts =
+                                clock_secs * 1_000_000_000 + (rng.gen_range(400) as i64) * 1_000_000;
+                            note_mtimes.push(note_ts);
+                        }
+                        // Note deletion / mtime regression (7%)
+                        86..=92 => {
+                            if note_mtimes.pop().is_some() {
+                                note_deletes += 1;
+                            }
+                        }
+                        // Transcript truncation / rewind to an earlier valid prefix (7%)
+                        _ => {
+                            let target_idx = rng.gen_range(committed_offsets.len() as u64) as usize;
+                            let target_len = committed_offsets[target_idx];
+                            if target_len < file_bytes.len() {
+                                truncations += 1;
+                            }
+                            file_bytes.truncate(target_len);
+                            committed_offsets.truncate(target_idx + 1);
+                            std::fs::write(&transcript, &file_bytes).unwrap();
+                        }
+                    }
+                }
+
+                let latest_note = note_mtimes.last().copied();
+                let now_nanos = clock_secs * 1_000_000_000 + 500_000_000;
+
+                advance_from_transcript(&mut inc_state, &transcript, latest_note, now_nanos)
+                    .unwrap();
+
+                let mut fresh_state = ConversationState::fresh(
+                    format!("diff-{seed}"),
+                    transcript.to_string_lossy(),
+                );
+                fresh_state.last_reminded_at_nanos = inc_state.last_reminded_at_nanos;
+                advance_from_transcript(&mut fresh_state, &transcript, latest_note, now_nanos)
+                    .unwrap();
+
+                assert_eq!(
+                    inc_state.spent_tokens, fresh_state.spent_tokens,
+                    "seed={seed} step={step_idx}: spent_tokens mismatch"
+                );
+                assert_eq!(
+                    inc_state.prev_ctx, fresh_state.prev_ctx,
+                    "seed={seed} step={step_idx}: prev_ctx mismatch"
+                );
+                assert_eq!(
+                    inc_state.transcript_offset, fresh_state.transcript_offset,
+                    "seed={seed} step={step_idx}: transcript_offset mismatch"
+                );
+                assert_eq!(
+                    inc_state.last_processed_ts_nanos, fresh_state.last_processed_ts_nanos,
+                    "seed={seed} step={step_idx}: last_processed_ts_nanos mismatch"
+                );
+                assert_eq!(
+                    inc_state.spent_tokens > THRESHOLD,
+                    fresh_state.spent_tokens > THRESHOLD,
+                    "seed={seed} step={step_idx}: threshold decision mismatch"
+                );
+
+                // Simulate reminder trigger when threshold exceeded on a clean line boundary.
+                if inc_state.spent_tokens > THRESHOLD && !pending_partial {
+                    reminders_fired += 1;
+                    let reminded_ts = inc_state
+                        .last_processed_ts_nanos
+                        .map_or(now_nanos, |last| now_nanos.max(last));
+                    inc_state.last_reminded_at_nanos = Some(reminded_ts);
+                    inc_state.baseline_ts_nanos = Some(
+                        inc_state
+                            .baseline_ts_nanos
+                            .map_or(reminded_ts, |b| b.max(reminded_ts)),
+                    );
+                    inc_state.baseline_offset = Some(inc_state.transcript_offset);
+                    inc_state.spent_tokens = 0;
+
+                    let mut post_reminder_fresh = ConversationState::fresh(
+                        format!("diff-{seed}"),
+                        transcript.to_string_lossy(),
+                    );
+                    post_reminder_fresh.last_reminded_at_nanos = Some(reminded_ts);
+                    advance_from_transcript(
+                        &mut post_reminder_fresh,
+                        &transcript,
+                        latest_note,
+                        now_nanos,
+                    )
+                    .unwrap();
+
+                    assert_eq!(
+                        inc_state.spent_tokens, post_reminder_fresh.spent_tokens,
+                        "seed={seed} step={step_idx}: post-reminder spent_tokens mismatch"
+                    );
+                    assert_eq!(
+                        inc_state.prev_ctx, post_reminder_fresh.prev_ctx,
+                        "seed={seed} step={step_idx}: post-reminder prev_ctx mismatch"
+                    );
+                }
+            }
+        }
+
+        assert!(reminders_fired > 0, "expected reminders to fire in traces");
+        assert!(truncations > 0, "expected truncations in traces");
+        assert!(note_deletes > 0, "expected note deletions in traces");
+        assert!(partial_lines > 0, "expected partial lines in traces");
+    }
+
+    #[test]
+    fn same_second_interleaved_reminders_notes_and_partial_lines_match_oracle() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let transcript = tmp.path().join("same_second.jsonl");
+
+        // Step 0 + Step 1 at 10:00:05Z -> spent = 500 + (85_000 - 40_000) + 1_000 = 46_500.
+        let s0 = format!("{}\n", planner_line("2026-12-12T10:00:05Z", 40_000, 0, 500));
+        let s1 = format!(
+            "{}\n",
+            planner_line("2026-12-12T10:00:05Z", 45_000, 40_000, 1_000)
+        );
+        append_bytes(&transcript, s0.as_bytes());
+        append_bytes(&transcript, s1.as_bytes());
+
+        let mut state = ConversationState::fresh("same-sec", transcript.to_string_lossy());
+        advance_from_transcript(&mut state, &transcript, None, ts("2026-12-12T10:00:05.150Z"))
+            .unwrap();
+        assert_eq!(state.spent_tokens, 46_500);
+        assert_eq!(state.prev_ctx, Some(85_000));
+
+        // Simulate same-second reminder firing at 10:00:05.200Z.
+        let reminder_ts = ts("2026-12-12T10:00:05.200Z");
+        state.last_reminded_at_nanos = Some(reminder_ts);
+        state.baseline_ts_nanos = Some(reminder_ts);
+        state.baseline_offset = Some(state.transcript_offset);
+        state.spent_tokens = 0;
+
+        // Step 2 appended at 10:00:05Z (same second as reminder, subsec 0 < 200ms).
+        let s2 = format!(
+            "{}\n",
+            planner_line("2026-12-12T10:00:05Z", 20_000, 85_000, 800)
+        );
+        append_bytes(&transcript, s2.as_bytes());
+        advance_from_transcript(&mut state, &transcript, None, ts("2026-12-12T10:00:05.300Z"))
+            .unwrap();
+        // Ground-truth oracle: +20_000 ctx delta + 800 output = 20_800.
+        assert_eq!(state.spent_tokens, 20_800);
+        assert_eq!(state.prev_ctx, Some(105_000));
+
+        // Contrast: a timestamp-only cold rescan loses Step 2 because 10:00:05.000Z <= 10:00:05.200Z.
+        let mut cold_ts_only = ConversationState::fresh("same-sec", transcript.to_string_lossy());
+        cold_ts_only.last_reminded_at_nanos = Some(reminder_ts);
+        advance_from_transcript(
+            &mut cold_ts_only,
+            &transcript,
+            None,
+            ts("2026-12-12T10:00:05.300Z"),
+        )
+        .unwrap();
+        assert_eq!(cold_ts_only.spent_tokens, 0);
+
+        // Partial Step 3 arrives without '\n' while a note is updated at 10:00:05.400Z.
+        let s3_partial = planner_line("2026-12-12T10:00:05Z", 10_000, 105_000, 200);
+        append_bytes(&transcript, s3_partial.as_bytes());
+        let note_ts = ts("2026-12-12T10:00:05.400Z");
+        advance_from_transcript(
+            &mut state,
+            &transcript,
+            Some(note_ts),
+            ts("2026-12-12T10:00:05.450Z"),
+        )
+        .unwrap();
+        assert_eq!(state.spent_tokens, 0);
+        assert_eq!(state.baseline_offset, None);
+        assert_eq!(state.last_seen_note_mtime_nanos, None);
+
+        // '\n' arrives for Step 3: Step 3 (10:00:05.000Z <= 10:00:05.400Z) updates prev_ctx only
+        // and baseline_offset anchors at EOF after Step 3.
+        append_bytes(&transcript, b"\n");
+        advance_from_transcript(
+            &mut state,
+            &transcript,
+            Some(note_ts),
+            ts("2026-12-12T10:00:05.500Z"),
+        )
+        .unwrap();
+        assert_eq!(state.spent_tokens, 0);
+        assert_eq!(state.prev_ctx, Some(115_000));
+        assert_eq!(state.baseline_offset, Some(state.transcript_offset));
+        assert_eq!(state.last_seen_note_mtime_nanos, Some(note_ts));
+
+        // Step 4 appended at 10:00:05Z (same second as note_ts 10:00:05.400Z!).
+        let s4 = format!(
+            "{}\n",
+            planner_line("2026-12-12T10:00:05Z", 25_000, 115_000, 1_000)
+        );
+        append_bytes(&transcript, s4.as_bytes());
+        advance_from_transcript(
+            &mut state,
+            &transcript,
+            Some(note_ts),
+            ts("2026-12-12T10:00:05.800Z"),
+        )
+        .unwrap();
+        // Ground-truth oracle: +25_000 ctx delta + 1_000 output = 26_000.
+        assert_eq!(state.spent_tokens, 26_000);
+        assert_eq!(state.prev_ctx, Some(140_000));
+
+        // Step 5 appended in the next second (10:00:06Z): +20_000 ctx delta + 500 output.
+        let s5 = format!(
+            "{}\n",
+            planner_line("2026-12-12T10:00:06Z", 20_000, 140_000, 500)
+        );
+        append_bytes(&transcript, s5.as_bytes());
+        advance_from_transcript(
+            &mut state,
+            &transcript,
+            Some(note_ts),
+            ts("2026-12-12T10:00:06.200Z"),
+        )
+        .unwrap();
+        assert_eq!(state.spent_tokens, 26_000 + 20_000 + 500);
+        assert_eq!(state.prev_ctx, Some(160_000));
+    }
 }
