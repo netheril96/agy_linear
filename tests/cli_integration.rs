@@ -297,3 +297,78 @@ fn fails_open_on_empty_invalid_json_and_missing_transcript() {
     assert!(missing_out.status.success());
     assert_eq!(String::from_utf8(missing_out.stdout).unwrap().trim(), "{}");
 }
+
+fn read_utf8_no_bom(path: &Path) -> String {
+    let bytes = fs::read(path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    assert!(
+        !bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "{} must be UTF-8 without BOM",
+        path.display()
+    );
+    String::from_utf8(bytes)
+        .unwrap_or_else(|e| panic!("{} must be valid UTF-8: {e}", path.display()))
+}
+
+#[test]
+fn plugin_manifest_readme_and_staging_dir_are_valid() {
+    let plugin_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin");
+
+    // plugin/plugin.json: UTF-8 without BOM, valid JSON conforming to official schema allowlist.
+    let manifest_raw = read_utf8_no_bom(&plugin_dir.join("plugin.json"));
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    let obj = manifest
+        .as_object()
+        .expect("plugin.json must be a JSON object");
+
+    const ALLOWED_KEYS: &[&str] = &[
+        "$schema",
+        "name",
+        "displayName",
+        "description",
+        "version",
+        "disabled",
+        "logo",
+        "suggestedPrompts",
+        "skills",
+        "author",
+        "homepage",
+        "repository",
+        "license",
+        "keywords",
+        "extensions",
+    ];
+    for key in obj.keys() {
+        assert!(
+            ALLOWED_KEYS.contains(&key.as_str()),
+            "unexpected top-level key in plugin.json: {key}"
+        );
+    }
+
+    assert_eq!(obj.get("name").and_then(|v| v.as_str()), Some("rsy-linear"));
+
+    let prompts = obj
+        .get("suggestedPrompts")
+        .and_then(|v| v.as_array())
+        .expect("suggestedPrompts must be an array");
+    assert!(
+        (1..=3).contains(&prompts.len()),
+        "suggestedPrompts must contain 1..=3 entries, got {}",
+        prompts.len()
+    );
+    for prompt in prompts {
+        let text = prompt
+            .as_str()
+            .expect("each suggestedPrompt must be a string");
+        assert!(!text.trim().is_empty(), "suggestedPrompt must be non-blank");
+    }
+
+    // plugin/README.md: UTF-8 without BOM and non-empty.
+    let readme = read_utf8_no_bom(&plugin_dir.join("README.md"));
+    assert!(!readme.trim().is_empty());
+
+    // plugin/bin/.gitkeep exists to track the binary staging directory.
+    assert!(plugin_dir.join("bin").join(".gitkeep").is_file());
+
+    // No root plugin/hooks.json: hooks remain strictly agent-scoped.
+    assert!(!plugin_dir.join("hooks.json").exists());
+}

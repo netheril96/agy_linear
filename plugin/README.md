@@ -1,0 +1,22 @@
+# RSY Linear (`rsy-linear`)
+
+An Antigravity plugin for long-horizon code review and codebase research sessions.
+
+## Included Components
+
+### `rsy-linear-agent`
+
+A custom agent (available as both a main agent and subagent) tailored for deep code review and research:
+
+- **Read-only workspace by default**: Inspects workspace files without modifying them unless explicitly instructed; writes intermediate working notes only inside its artifact directory.
+- **Incremental `*.notes.md` notebooks**: Periodically flushes unstructured findings, hypotheses, dead ends, and file/line references to `*.notes.md` files under the artifact directory (written as plain files without `ArtifactMetadata` so the Artifacts panel stays clean).
+- **Topic-scoped final synthesis**: Reads back the relevant `*.notes.md` file(s) for the current topic before producing the final report.
+- **Compaction-safe summarization**: Preserves all unflushed findings concisely during conversation summarization or compaction while referencing already-flushed `*.notes.md` paths without duplicating them.
+
+### `rsy-linear notes-reminder` Hook
+
+An agent-scoped `PreInvocation` hook wired exclusively to `rsy-linear-agent` via `agents/rsy-linear-agent/hooks.json`:
+
+- Tracks tokens consumed strictly after the latest `*.notes.md` update or previous reminder by incrementally scanning `transcript.jsonl` from a saved byte offset.
+- Persists lightweight per-conversation CBOR state under `$PLUGIN_DATA/notes-reminder/` (falling back to `~/.gemini/antigravity/plugin_data/rsy-linear/notes-reminder/`).
+- Injects a brief reminder when spent tokens exceed the configured threshold (default `40000`) and fails open (`{}`) on any I/O or parsing error so turns are never interrupted.

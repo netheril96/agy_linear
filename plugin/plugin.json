@@ -1,0 +1,12 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "rsy-linear",
+  "displayName": "RSY Linear",
+  "version": "0.1.0",
+  "description": "Custom research and code review agents with periodic notebook reminders for long-horizon sessions.",
+  "suggestedPrompts": [
+    "Review the recent changes in this repository for bugs and edge cases",
+    "Research how this codebase implements authentication and document the flow",
+    "Audit this module's error handling and concurrency assumptions"
+  ]
+}
