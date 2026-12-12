@@ -467,7 +467,14 @@ fn plugin_skills_have_valid_frontmatter_and_no_bom() {
         .join("plugin")
         .join("skills");
 
-    for skill_name in ["rsy-test-coverage", "rsy-best-practices"] {
+    for skill_name in [
+        "rsy-test-coverage",
+        "rsy-best-practices",
+        "rsy-plan",
+        "rsy-impl",
+        "rsy-fast-research",
+        "rsy-verified-research",
+    ] {
         let skill_md_path = skills_dir.join(skill_name).join("SKILL.md");
         let raw = read_utf8_no_bom(&skill_md_path);
         let stripped = raw

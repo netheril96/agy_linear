@@ -17,6 +17,10 @@ Cross-platform Antigravity plugin (`rsy-linear`) providing a custom long-horizon
 - **Global skills** (`plugin/skills/`):
   - `rsy-test-coverage`: Designing decoupled, thorough unit and integration test suites across boundaries, failure modes, differential invariants, and real integration seams.
   - `rsy-best-practices`: Compile-time correctness, clean OOP and interface segregation, safe concurrency with compile-time lock guards, atomic state consistency, and disciplined error/resource handling.
+  - `rsy-plan`: Reviewed planning with upfront Requirements (goals/non-goals, fail-fast unsupported cases, threat model), `rsy-linear-agent` convergence loop, and user-facing disagreements summary.
+  - `rsy-impl`: Dual-agent implementation pairing a Developer subagent with an independent `rsy-linear-agent` Reviewer judged by the coordinator until convergence.
+  - `rsy-fast-research`: Focused `rsy-linear-agent` research with read-only or rollbackable-commit workspace hygiene.
+  - `rsy-verified-research`: High-confidence `rsy-linear-agent` research verified by an independent `rsy-linear-agent` Reviewer in a convergence loop.
 
 ## Repository Structure
 
@@ -41,8 +45,12 @@ Cross-platform Antigravity plugin (`rsy-linear`) providing a custom long-horizon
 │   │   ├── agent.md                    # Agent frontmatter and system prompt
 │   │   └── hooks.json                  # Agent-scoped PreInvocation hook config
 │   └── skills/
-│       ├── rsy-test-coverage/SKILL.md  # Decoupled unit & integration test coverage skill
-│       └── rsy-best-practices/SKILL.md # OOP, concurrency & compile-time correctness skill
+│       ├── rsy-test-coverage/SKILL.md     # Decoupled unit & integration test coverage skill
+│       ├── rsy-best-practices/SKILL.md    # OOP, concurrency & compile-time correctness skill
+│       ├── rsy-plan/SKILL.md              # Reviewed planning with upfront Requirements & threat model
+│       ├── rsy-impl/SKILL.md              # Dual-agent dev + rsy-linear-agent review loop
+│       ├── rsy-fast-research/SKILL.md     # Fast rsy-linear-agent research with workspace hygiene
+│       └── rsy-verified-research/SKILL.md # Research + independent rsy-linear-agent review loop
 └── scripts/
     ├── install.ps1                     # Windows release build & install script
     └── install.sh                      # Linux/macOS release build & install script
