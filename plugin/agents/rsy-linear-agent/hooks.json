@@ -4,7 +4,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "\"../../bin/rsy-linear\" notes-reminder --threshold 40000",
+        "command": "cd . && \"../../bin/rsy-linear\" notes-reminder --threshold 40000",
         "timeout": 10
       }
     ]

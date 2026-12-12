@@ -453,7 +453,167 @@ fn agent_definition_and_scoped_hooks_json_are_valid() {
     assert_eq!(entry.get("type").and_then(|v| v.as_str()), Some("command"));
     assert_eq!(
         entry.get("command").and_then(|v| v.as_str()),
-        Some("\"../../bin/rsy-linear\" notes-reminder --threshold 40000")
+        Some("cd . && \"../../bin/rsy-linear\" notes-reminder --threshold 40000")
     );
     assert_eq!(entry.get("timeout").and_then(|v| v.as_u64()), Some(10));
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ShellMode {
+    #[cfg(windows)]
+    CmdRaw,
+    #[cfg(windows)]
+    CmdWrapped,
+    #[cfg(not(windows))]
+    PosixSh,
+}
+
+fn run_shell_hook(
+    mode: ShellMode,
+    command_str: &str,
+    cwd: &Path,
+    plugin_data: &Path,
+    stdin_bytes: &[u8],
+) -> Output {
+    let mut cmd = match mode {
+        #[cfg(windows)]
+        ShellMode::CmdRaw => {
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new("cmd");
+            c.arg("/c").raw_arg(command_str);
+            c
+        }
+        #[cfg(windows)]
+        ShellMode::CmdWrapped => {
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new("cmd");
+            c.args(["/d", "/s", "/c"])
+                .raw_arg(format!("\"{command_str}\""));
+            c
+        }
+        #[cfg(not(windows))]
+        ShellMode::PosixSh => {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(command_str);
+            c
+        }
+    };
+
+    cmd.current_dir(cwd)
+        .env("PLUGIN_DATA", plugin_data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_bytes).unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn shell_hook_execution_succeeds_from_spaced_plugin_and_data_paths() {
+    let tmp = TempDir::new().unwrap();
+
+    // Stage plugin bundle under a path containing spaces.
+    let staged_plugin = tmp.path().join("my plugins").join("rsy-linear");
+    let staged_bin_dir = staged_plugin.join("bin");
+    let staged_agent_dir = staged_plugin.join("agents").join("rsy-linear-agent");
+    fs::create_dir_all(&staged_bin_dir).unwrap();
+    fs::create_dir_all(&staged_agent_dir).unwrap();
+
+    let bin_name = format!("rsy-linear{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(BIN_PATH, staged_bin_dir.join(bin_name)).unwrap();
+
+    let repo_hooks_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("plugin")
+        .join("agents")
+        .join("rsy-linear-agent")
+        .join("hooks.json");
+    let staged_hooks_path = staged_agent_dir.join("hooks.json");
+    fs::copy(&repo_hooks_path, &staged_hooks_path).unwrap();
+
+    // Parse exact command string from the staged hooks.json.
+    let hooks_json: serde_json::Value =
+        serde_json::from_str(&read_utf8_no_bom(&staged_hooks_path)).unwrap();
+    let command_str = hooks_json["notes-reminder"]["PreInvocation"][0]["command"]
+        .as_str()
+        .expect("hooks.json must contain a command string");
+
+    // Use spaced paths for PLUGIN_DATA, transcript, and artifacts as well.
+    let plugin_data = tmp.path().join("plugin data").join("rsy-linear");
+    let artifacts = tmp.path().join("my artifacts").join("conv 1");
+    let transcript_dir = tmp.path().join("my transcripts");
+    fs::create_dir_all(&artifacts).unwrap();
+    fs::create_dir_all(&transcript_dir).unwrap();
+    let transcript = transcript_dir.join("transcript.jsonl");
+
+    // Over-threshold (> 40,000 tokens) transcript.
+    append_planner_step(&transcript, "2026-01-01T10:00:01Z", 20_000, 0, 500);
+    append_planner_step(&transcript, "2026-01-01T10:00:10Z", 42_000, 20_000, 500);
+
+    #[cfg(windows)]
+    let modes = [
+        ("cmd-raw", ShellMode::CmdRaw),
+        ("cmd-wrapped", ShellMode::CmdWrapped),
+    ];
+    #[cfg(not(windows))]
+    let modes = [("posix-sh", ShellMode::PosixSh)];
+
+    for (label, mode) in modes {
+        let conv_id = format!("shell-e2e-{label}");
+        let payload = hook_payload(&conv_id, &transcript, &artifacts);
+
+        // First shell invocation triggers reminder and creates CBOR state under spaced PLUGIN_DATA.
+        let out1 = run_shell_hook(mode, command_str, &staged_agent_dir, &plugin_data, &payload);
+        assert!(
+            out1.status.success(),
+            "{label}: first shell hook failed (status={:?}): stderr={}",
+            out1.status.code(),
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        let stdout1 = String::from_utf8(out1.stdout).unwrap();
+        let parsed1: serde_json::Value = serde_json::from_str(stdout1.trim()).unwrap();
+        assert_eq!(
+            parsed1,
+            serde_json::json!({
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": REMINDER_MESSAGE
+                        }
+                    }
+                ]
+            }),
+            "{label}: unexpected first shell hook output"
+        );
+
+        let cbor_path = plugin_data
+            .join("notes-reminder")
+            .join(format!("{conv_id}.cbor"));
+        assert!(
+            cbor_path.is_file(),
+            "{label}: expected CBOR state file at {}",
+            cbor_path.display()
+        );
+        let persisted = state::load_state(&cbor_path).unwrap();
+        assert_eq!(persisted.conversation_id, conv_id);
+        assert_eq!(persisted.spent_tokens, 0);
+        assert!(persisted.last_reminded_at_nanos.is_some());
+
+        // Second shell invocation with identical state is debounced and emits {}.
+        let out2 = run_shell_hook(mode, command_str, &staged_agent_dir, &plugin_data, &payload);
+        assert!(
+            out2.status.success(),
+            "{label}: second shell hook failed (status={:?}): stderr={}",
+            out2.status.code(),
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out2.stdout).unwrap().trim(),
+            "{}",
+            "{label}: second invocation should be debounced"
+        );
+    }
 }
