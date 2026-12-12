@@ -26,36 +26,64 @@ if ($normalizedDest -eq $resolvedHome) {
 }
 
 $repoRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+$normalizedRepo = $repoRoot.TrimEnd('\', '/')
 $pluginSrc = [System.IO.Path]::GetFullPath((Join-Path $repoRoot 'plugin'))
+$normalizedPlugin = $pluginSrc.TrimEnd('\', '/')
 if (-not (Test-Path -LiteralPath $pluginSrc -PathType Container)) {
     throw "Plugin source directory not found: $pluginSrc"
 }
 
-if ($normalizedDest -eq $repoRoot.TrimEnd('\', '/')) {
-    throw "Refusing to install over repository root: $resolvedDest"
+if ($normalizedDest -eq $normalizedRepo -or
+    $normalizedRepo.StartsWith($normalizedDest + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing to install into repository root or an ancestor of the repository: $resolvedDest"
 }
 
-if ($normalizedDest -eq $pluginSrc.TrimEnd('\', '/')) {
-    throw "Refusing to install over plugin source directory: $resolvedDest"
+if ($normalizedDest -eq $normalizedPlugin -or
+    $normalizedDest.StartsWith($normalizedPlugin + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing to install inside plugin source directory: $resolvedDest"
 }
 
 $cargoArgs = @('build', '--release')
+$metaArgs = @('metadata', '--format-version', '1', '--no-deps')
 if ($Offline) {
     $cargoArgs += '--offline'
+    $metaArgs += '--offline'
 }
 
-Write-Host "Building rsy-linear (release)..."
+Write-Host 'Building rsy-linear (release)...'
+$targetDir = $null
 Push-Location $repoRoot
 try {
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build --release failed with exit code $LASTEXITCODE"
     }
+
+    $metadataRaw = (& cargo @metaArgs) -join "`n"
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($metadataRaw)) {
+        $metadata = $metadataRaw | ConvertFrom-Json
+        if ($metadata.PSObject.Properties['target_directory'] -and
+            -not [string]::IsNullOrWhiteSpace($metadata.target_directory)) {
+            $targetDir = [System.IO.Path]::GetFullPath($metadata.target_directory)
+        }
+    }
 } finally {
     Pop-Location
 }
 
-$builtBinary = Join-Path $repoRoot 'target\release\rsy-linear.exe'
+if ([string]::IsNullOrWhiteSpace($targetDir)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        if ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+            $targetDir = [System.IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+        } else {
+            $targetDir = [System.IO.Path]::GetFullPath((Join-Path $repoRoot $env:CARGO_TARGET_DIR))
+        }
+    } else {
+        $targetDir = Join-Path $repoRoot 'target'
+    }
+}
+
+$builtBinary = Join-Path (Join-Path $targetDir 'release') 'rsy-linear.exe'
 if (-not (Test-Path -LiteralPath $builtBinary -PathType Leaf)) {
     throw "Expected compiled binary at: $builtBinary"
 }

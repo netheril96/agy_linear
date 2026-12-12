@@ -44,6 +44,39 @@ normalize_abs_path() {
   fi
 }
 
+resolve_target_dir() {
+  local -a meta_args=(metadata --format-version 1 --no-deps)
+  if (( OFFLINE == 1 )); then
+    meta_args+=(--offline)
+  fi
+
+  local meta_json=""
+  if meta_json="$(CDPATH= cd -- "$REPO_ROOT" && cargo "${meta_args[@]}" 2>/dev/null)"; then
+    local parsed=""
+    if command -v python3 >/dev/null 2>&1; then
+      parsed="$(printf '%s' "$meta_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("target_directory", ""))' 2>/dev/null || true)"
+    elif command -v jq >/dev/null 2>&1; then
+      parsed="$(printf '%s' "$meta_json" | jq -r '.target_directory // empty' 2>/dev/null || true)"
+    else
+      parsed="$(printf '%s' "$meta_json" | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+    fi
+    if [[ -n "$parsed" ]]; then
+      printf '%s\n' "$parsed"
+      return 0
+    fi
+  fi
+
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    if [[ "$CARGO_TARGET_DIR" == /* ]]; then
+      normalize_abs_path "$CARGO_TARGET_DIR"
+    else
+      normalize_abs_path "${REPO_ROOT}/${CARGO_TARGET_DIR}"
+    fi
+  else
+    printf '%s/target\n' "$REPO_ROOT"
+  fi
+}
+
 DEST=""
 DEST_SET=0
 OFFLINE=0
@@ -116,7 +149,7 @@ if [[ "$DEST" != /* ]]; then
 fi
 DEST="$(normalize_abs_path "$DEST")"
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 REPO_ROOT_NORM="$(normalize_abs_path "$REPO_ROOT")"
 PLUGIN_SRC="${REPO_ROOT}/plugin"
 PLUGIN_SRC_NORM="$(normalize_abs_path "$PLUGIN_SRC")"
@@ -139,13 +172,13 @@ if [[ -n "${HOME:-}" ]]; then
   fi
 fi
 
-if [[ "$DEST" == "$REPO_ROOT_NORM" ]]; then
-  echo "error: refusing to install over repository root: ${DEST}" >&2
+if [[ "$DEST" == "$REPO_ROOT_NORM" || "$REPO_ROOT_NORM" == "$DEST"/* ]]; then
+  echo "error: refusing to install into repository root or an ancestor of the repository: ${DEST}" >&2
   exit 1
 fi
 
-if [[ "$DEST" == "$PLUGIN_SRC_NORM" ]]; then
-  echo "error: refusing to install over plugin source directory: ${DEST}" >&2
+if [[ "$DEST" == "$PLUGIN_SRC_NORM" || "$DEST" == "$PLUGIN_SRC_NORM"/* ]]; then
+  echo "error: refusing to install inside plugin source directory: ${DEST}" >&2
   exit 1
 fi
 
@@ -155,9 +188,10 @@ if (( OFFLINE == 1 )); then
 fi
 
 echo "Building rsy-linear (release)..."
-(cd "$REPO_ROOT" && cargo "${CARGO_ARGS[@]}")
+(CDPATH= cd -- "$REPO_ROOT" && cargo "${CARGO_ARGS[@]}")
 
-BUILT_BIN="${REPO_ROOT}/target/release/rsy-linear"
+TARGET_DIR="$(resolve_target_dir)"
+BUILT_BIN="${TARGET_DIR}/release/rsy-linear"
 if [[ ! -f "$BUILT_BIN" ]]; then
   echo "error: expected compiled binary at: ${BUILT_BIN}" >&2
   exit 1

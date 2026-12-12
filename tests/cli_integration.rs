@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsy_linear::notes_reminder::{REMINDER_MESSAGE, state};
 use tempfile::TempDir;
@@ -146,22 +146,28 @@ fn over_threshold_triggers_debounces_and_resets_after_note_update() {
     assert!(out3.status.success());
     assert_eq!(String::from_utf8(out3.stdout).unwrap().trim(), "{}");
 
-    // Write a *.notes.md file strictly after last_reminded_at_nanos and strictly before Utc::now().
+    // Write a *.notes.md file with a 2-second-aligned whole-second mtime strictly after
+    // last_reminded_at_nanos (immune to coarse-grained FS mtime truncation) and wait until
+    // wall-clock time has passed it so baseline_offset is anchored on the warm run.
     let cbor_path = plugin_data.join("notes-reminder").join("cli-over.cbor");
     let reminded_nanos = state::load_state(&cbor_path)
         .unwrap()
         .last_reminded_at_nanos
         .unwrap();
-    thread::sleep(Duration::from_millis(20));
+    let reminded_secs = (reminded_nanos / 1_000_000_000) as u64;
+    let note_mtime_secs = ((reminded_secs / 2) + 1) * 2;
+    let note_time = UNIX_EPOCH + Duration::from_secs(note_mtime_secs);
 
     let note_path = artifacts.join("findings.notes.md");
     let mut note_file = File::create(&note_path).unwrap();
     note_file.write_all(b"- flushed finding\n").unwrap();
-    let note_mtime_nanos = (reminded_nanos + 1_000_000) as u64;
-    note_file
-        .set_modified(UNIX_EPOCH + Duration::from_nanos(note_mtime_nanos))
-        .unwrap();
+    note_file.set_modified(note_time).unwrap();
     drop(note_file);
+
+    let target_now = note_time + Duration::from_millis(50);
+    if let Ok(wait) = target_now.duration_since(SystemTime::now()) {
+        thread::sleep(wait);
+    }
 
     // Warm hook run sees the new note and resets spent_tokens to 0.
     let out4 = run_bin(

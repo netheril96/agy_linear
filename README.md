@@ -44,7 +44,7 @@ Cross-platform Antigravity plugin (`rsy-linear`) providing a custom long-horizon
 
 ## Building & Testing
 
-Requires a Rust toolchain supporting Edition 2024.
+Requires Rust 1.88+ (Edition 2024).
 
 ```bash
 cargo test

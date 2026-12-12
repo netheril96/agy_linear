@@ -117,6 +117,13 @@ pub fn apply_planner_step(
     }
 }
 
+/// Outcome metadata returned by [`advance_from_transcript`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdvanceOutcome {
+    /// Whether scanning stopped before EOF due to an unterminated trailing line (missing `\n`).
+    pub hit_partial_line: bool,
+}
+
 /// Incrementally advances `state` by reading newly appended `\n`-terminated lines from
 /// `transcript_path`, falling back to a full rescan from offset `0` whenever the transcript
 /// path changed, the file shrank, or the effective baseline regressed / moved earlier than
@@ -126,7 +133,7 @@ pub fn advance_from_transcript(
     transcript_path: &Path,
     latest_note_mtime_nanos: Option<i64>,
     now_nanos: i64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<AdvanceOutcome> {
     let mut file = File::open(transcript_path)
         .with_context(|| format!("failed to open transcript {}", transcript_path.display()))?;
     let file_len = file
@@ -207,7 +214,7 @@ pub fn advance_from_transcript(
         state.last_seen_note_mtime_nanos = latest_note_mtime_nanos;
     }
 
-    Ok(())
+    Ok(AdvanceOutcome { hit_partial_line })
 }
 
 #[cfg(test)]

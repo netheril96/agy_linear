@@ -49,7 +49,8 @@ fn run_notes_reminder(
             "{}".to_owned()
         }
     };
-    writeln!(out, "{json}")
+    writeln!(out, "{json}")?;
+    out.flush()
 }
 
 fn run(cli: &Cli, input: impl Read, out: &mut impl Write) -> io::Result<()> {

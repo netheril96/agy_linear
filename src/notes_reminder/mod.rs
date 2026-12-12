@@ -85,9 +85,28 @@ fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
         && let Some(home) = std::env::home_dir()
     {
-        return home.join(rest);
+        #[cfg(windows)]
+        {
+            let mut expanded = home;
+            for segment in rest.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                expanded.push(segment);
+            }
+            return expanded;
+        }
+        #[cfg(not(windows))]
+        {
+            return home.join(rest);
+        }
     }
     PathBuf::from(raw)
+}
+
+fn resolve_conversation_key(
+    conversation_id: Option<&str>,
+    expanded_transcript_path: &std::path::Path,
+) -> Option<String> {
+    let expanded = expanded_transcript_path.to_string_lossy();
+    state::sanitize_conversation_key(conversation_id, Some(expanded.as_ref()))
 }
 
 /// Evaluates a `PreInvocation` hook payload against the transcript and `*.notes.md` files,
@@ -105,8 +124,7 @@ pub fn evaluate_hook(input: &HookInput, config: &Config, now_nanos: i64) -> Hook
     };
     let transcript_path = expand_tilde(raw_transcript);
 
-    let conv_key =
-        state::sanitize_conversation_key(input.conversation_id.as_deref(), Some(raw_transcript));
+    let conv_key = resolve_conversation_key(input.conversation_id.as_deref(), &transcript_path);
     let state_file = conv_key.as_deref().and_then(|key| {
         state::default_state_dir(config.state_dir_override.as_deref())
             .map(|dir| state::resolve_state_file_path(&dir, key))
@@ -127,23 +145,35 @@ pub fn evaluate_hook(input: &HookInput, config: &Config, now_nanos: i64) -> Hook
         .map(expand_tilde)
         .and_then(|dir| notes::find_latest_note_mtime(&dir));
 
-    if let Err(err) = transcript::advance_from_transcript(
+    let outcome = match transcript::advance_from_transcript(
         &mut working_state,
         &transcript_path,
         latest_note_mtime,
         now_nanos,
     ) {
-        eprintln!("rsy-linear notes-reminder: failed to scan transcript: {err}");
-        return HookOutput::empty();
-    }
+        Ok(outcome) => outcome,
+        Err(err) => {
+            eprintln!("rsy-linear notes-reminder: failed to scan transcript: {err}");
+            return HookOutput::empty();
+        }
+    };
 
     let output = if working_state.spent_tokens > config.threshold {
-        let reminded_ts = working_state
-            .last_processed_ts_nanos
-            .map_or(now_nanos, |last| now_nanos.max(last));
+        let reminded_ts = [
+            Some(now_nanos),
+            working_state.last_processed_ts_nanos,
+            working_state.last_reminded_at_nanos,
+            working_state.baseline_ts_nanos,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(now_nanos);
+
         working_state.last_reminded_at_nanos = Some(reminded_ts);
-        working_state.baseline_ts_nanos = working_state.baseline_ts_nanos.max(Some(reminded_ts));
-        working_state.baseline_offset = Some(working_state.transcript_offset);
+        working_state.baseline_ts_nanos = Some(reminded_ts);
+        working_state.baseline_offset =
+            (!outcome.hit_partial_line).then_some(working_state.transcript_offset);
         working_state.spent_tokens = 0;
         HookOutput::reminder()
     } else {
@@ -560,5 +590,145 @@ mod tests {
             run_from_reader(&b"{not valid json"[..], &config),
             HookOutput::empty()
         );
+    }
+
+    #[test]
+    fn backward_clock_jump_across_two_reminders_keeps_reminded_ts_monotonic() {
+        use std::io::{Seek, SeekFrom};
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let artifacts = tmp.path().join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let transcript = tmp.path().join("transcript.jsonl");
+
+        let config = Config {
+            threshold: DEFAULT_THRESHOLD,
+            state_dir_override: Some(state_dir.clone()),
+        };
+        let input = make_input("monotonic-clock", &transcript, &artifacts);
+
+        // Reminder 1 fires at 10:05:00Z (ahead of step timestamps).
+        append_planner_step(&transcript, "2026-12-12T10:00:01Z", 20_000, 0, 500);
+        append_planner_step(&transcript, "2026-12-12T10:00:10Z", 45_000, 20_000, 500);
+        let first_now = ts("2026-12-12T10:05:00Z");
+        assert_eq!(
+            evaluate_hook(&input, &config, first_now),
+            HookOutput::reminder()
+        );
+
+        // Wall clock jumps backward to 10:01:00Z while a new >40k step arrives (counted via baseline_offset).
+        append_planner_step(&transcript, "2026-12-12T10:01:00Z", 45_000, 65_000, 500);
+        let jumped_back_now = ts("2026-12-12T10:01:00Z");
+        assert_eq!(
+            evaluate_hook(&input, &config, jumped_back_now),
+            HookOutput::reminder()
+        );
+
+        // last_reminded_at_nanos and baseline_ts_nanos must remain clamped >= first_now (10:05:00Z).
+        let cbor_path = state::resolve_state_file_path(&state_dir, "monotonic-clock");
+        let persisted = state::load_state(&cbor_path).unwrap();
+        assert_eq!(persisted.last_reminded_at_nanos, Some(first_now));
+        assert_eq!(persisted.baseline_ts_nanos, Some(first_now));
+        let offset_after_r2 = persisted.transcript_offset as usize;
+
+        // Corrupt bytes before offset_after_r2 to prove next run stays on fast path (no spurious rescan).
+        let mut f = OpenOptions::new().write(true).open(&transcript).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&vec![b'X'; offset_after_r2]).unwrap();
+        drop(f);
+
+        assert_eq!(
+            evaluate_hook(&input, &config, ts("2026-12-12T10:01:05Z")),
+            HookOutput::empty()
+        );
+    }
+
+    #[test]
+    fn reminder_firing_with_in_flight_partial_line_defers_baseline_offset() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let artifacts = tmp.path().join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let transcript = tmp.path().join("transcript.jsonl");
+
+        let config = Config {
+            threshold: DEFAULT_THRESHOLD,
+            state_dir_override: Some(state_dir.clone()),
+        };
+        let input = make_input("partial-reminder", &transcript, &artifacts);
+
+        // Steps 0 & 1 exceed threshold (> 40k).
+        append_planner_step(&transcript, "2026-12-12T10:00:01Z", 20_000, 0, 500);
+        append_planner_step(&transcript, "2026-12-12T10:00:05Z", 45_000, 20_000, 500);
+
+        // Step 2 is in flight (no trailing '\n') with a pre-reminder timestamp (10:00:08Z).
+        {
+            let mut f = OpenOptions::new().append(true).open(&transcript).unwrap();
+            write!(
+                f,
+                r#"{{"type":"PLANNER_RESPONSE","created_at":"2026-12-12T10:00:08Z","input_tokens":15000,"cache_read_tokens":65000,"output_tokens":400}}"#
+            )
+            .unwrap();
+        }
+
+        // Reminder fires at 10:00:10Z while partial line is held back -> baseline_offset must be None.
+        assert_eq!(
+            evaluate_hook(&input, &config, ts("2026-12-12T10:00:10Z")),
+            HookOutput::reminder()
+        );
+        let cbor_path = state::resolve_state_file_path(&state_dir, "partial-reminder");
+        let persisted = state::load_state(&cbor_path).unwrap();
+        assert_eq!(persisted.baseline_offset, None);
+        assert_eq!(
+            persisted.last_reminded_at_nanos,
+            Some(ts("2026-12-12T10:00:10Z"))
+        );
+
+        // Once '\n' arrives, Step 2 (10:00:08Z <= 10:00:10Z) is evaluated by timestamp as pre-baseline,
+        // updating prev_ctx to 80k without adding to spent_tokens (matching full rescan).
+        {
+            let mut f = OpenOptions::new().append(true).open(&transcript).unwrap();
+            f.write_all(b"\n").unwrap();
+        }
+        assert_eq!(
+            evaluate_hook(&input, &config, ts("2026-12-12T10:00:11Z")),
+            HookOutput::empty()
+        );
+        let after_partial = state::load_state(&cbor_path).unwrap();
+        assert_eq!(after_partial.prev_ctx, Some(80_000));
+        assert_eq!(after_partial.spent_tokens, 0);
+
+        // Subsequent post-reminder Step 3 (10:00:12Z) counts cleanly from prev_ctx = 80k.
+        append_planner_step(&transcript, "2026-12-12T10:00:12Z", 10_000, 80_000, 500);
+        assert_eq!(
+            evaluate_hook(&input, &config, ts("2026-12-12T10:00:13Z")),
+            HookOutput::empty()
+        );
+        let after_step3 = state::load_state(&cbor_path).unwrap();
+        assert_eq!(after_step3.spent_tokens, 10_500);
+    }
+
+    #[test]
+    fn fallback_conversation_key_uses_expanded_transcript_path() {
+        let Some(home) = std::env::home_dir() else {
+            return;
+        };
+        let tilde_slash = expand_tilde("~/.gemini/test/transcript.jsonl");
+        let absolute = home.join(".gemini").join("test").join("transcript.jsonl");
+
+        let key_from_tilde = resolve_conversation_key(None, &tilde_slash);
+        let key_from_abs = resolve_conversation_key(None, &absolute);
+        assert!(key_from_tilde.is_some());
+        assert_eq!(key_from_tilde, key_from_abs);
+
+        #[cfg(windows)]
+        {
+            let tilde_backslash = expand_tilde("~\\.gemini\\test\\transcript.jsonl");
+            assert_eq!(
+                resolve_conversation_key(None, &tilde_backslash),
+                key_from_abs
+            );
+        }
     }
 }

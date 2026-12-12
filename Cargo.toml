@@ -2,6 +2,7 @@
 name = "rsy-linear"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Cross-platform hook CLI for the rsy-linear Antigravity plugin"
 
 [[bin]]

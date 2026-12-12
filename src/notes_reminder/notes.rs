@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use walkdir::{DirEntry, WalkDir};
 
 const PRUNED_DIRS: &[&str] = &[".system_generated", "scratch"];
+const NOTES_SUFFIX: &[u8] = b".notes.md";
 
 fn should_descend(entry: &DirEntry) -> bool {
     if entry.depth() == 0 {
@@ -12,7 +13,9 @@ fn should_descend(entry: &DirEntry) -> bool {
     }
     if entry.file_type().is_dir()
         && let Some(name) = entry.file_name().to_str()
-        && PRUNED_DIRS.contains(&name)
+        && PRUNED_DIRS
+            .iter()
+            .any(|pruned| name.eq_ignore_ascii_case(pruned))
     {
         return false;
     }
@@ -20,9 +23,9 @@ fn should_descend(entry: &DirEntry) -> bool {
 }
 
 fn is_notes_file_name(name: &OsStr) -> bool {
-    name.to_string_lossy()
-        .to_ascii_lowercase()
-        .ends_with(".notes.md")
+    let bytes = name.as_encoded_bytes();
+    bytes.len() >= NOTES_SUFFIX.len()
+        && bytes[bytes.len() - NOTES_SUFFIX.len()..].eq_ignore_ascii_case(NOTES_SUFFIX)
 }
 
 /// Recursively scans `artifact_dir` for regular `*.notes.md` files (case-insensitive)
@@ -161,6 +164,35 @@ mod tests {
         );
         create_file_with_mtime(
             &tmp.path().join("nested/.system_generated/deep.notes.md"),
+            1_700_001_000,
+            0,
+        );
+
+        assert_eq!(find_latest_note_mtime(tmp.path()), Some(valid_ts));
+    }
+
+    #[test]
+    fn prunes_mixed_case_scratch_and_system_generated_subdirs() {
+        let tmp = TempDir::new().unwrap();
+        let valid_ts = create_file_with_mtime(&tmp.path().join("keep.notes.md"), 1_700_000_100, 0);
+
+        create_file_with_mtime(
+            &tmp.path().join("Scratch/ignored.notes.md"),
+            1_700_000_900,
+            0,
+        );
+        create_file_with_mtime(
+            &tmp.path().join(".System_Generated/ignored.notes.md"),
+            1_700_000_950,
+            0,
+        );
+        create_file_with_mtime(
+            &tmp.path().join("sub/SCRATCH/deep.notes.md"),
+            1_700_000_999,
+            0,
+        );
+        create_file_with_mtime(
+            &tmp.path().join("sub/.SYSTEM_GENERATED/deep.notes.md"),
             1_700_001_000,
             0,
         );
