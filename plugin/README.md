@@ -19,7 +19,11 @@ An agent-scoped `PreInvocation` hook wired exclusively to `rsy-linear-agent` via
 
 - Tracks tokens consumed strictly after the latest `*.notes.md` update or previous reminder by incrementally scanning `transcript.jsonl` from a saved byte offset.
 - Persists lightweight per-conversation CBOR state under `$PLUGIN_DATA/notes-reminder/` (falling back to `~/.gemini/antigravity/plugin_data/rsy-linear/notes-reminder/`).
-- Injects a brief reminder when spent tokens exceed the configured threshold (default `40000`) and fails open (`{}`) on any I/O or parsing error so turns are never interrupted.
+- Injects a brief reminder when spent tokens exceed the configured `--threshold` (default `40000`) and fails open (`{}`) on any I/O or parsing error so turns are never interrupted.
+- Configured with `--urgent-ctx 490000` (optional on the CLI; `--urgent-interval` defaults to `5000` and requires `--urgent-ctx`) to monitor estimated upcoming prompt context (`prev_ctx + last_output_tokens`):
+  - **`Armed` → `Active`**: when estimated context exceeds `--urgent-ctx`, injects an urgent near-compaction reminder (superseding the regular reminder) and repeats every `--urgent-interval` (`5000`) spent tokens until a `*.notes.md` file is updated.
+  - **`Active` → `Flushed`**: once `*.notes.md` is updated, stands down urgent reminders for the remainder of the current compaction cycle while regular `40000`-token reminders stay active.
+  - **Re-arming**: automatically returns to **`Armed`** after compaction drops estimated context back to/below `--urgent-ctx` (or on transcript reset).
 
 ### Global Skills
 
