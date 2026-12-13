@@ -69,12 +69,13 @@ pub fn parse_planner_response_line(line_bytes: &[u8]) -> Option<ParsedPlannerSte
 /// - A step is post-baseline when `baseline_offset` is set and `line_start_offset >= baseline_offset`,
 ///   or when `baseline_offset` is `None` and `baseline_ts_nanos` is either `None` or strictly less
 ///   than `step.created_at_nanos`.
-/// - Pre-baseline steps update `prev_ctx` only when `ctx > 0` without adding to `spent_tokens`.
+/// - Pre-baseline steps update `prev_ctx` and `last_output_tokens` only when `ctx > 0`
+///   without adding to `spent_tokens`.
 /// - Post-baseline steps with `ctx > 0` add `ctx.saturating_sub(prev) + output_tokens` when
 ///   `prev_ctx` is already anchored, or anchor `prev_ctx` and add only `output_tokens` on the
-///   first non-zero context step.
+///   first non-zero context step, and update `last_output_tokens = step.output_tokens`.
 /// - Post-baseline steps with `ctx == 0` (e.g., errored/canceled steps) add `output_tokens`
-///   without overwriting `prev_ctx`.
+///   without overwriting `prev_ctx` or `last_output_tokens`.
 pub fn apply_planner_step(
     state: &mut ConversationState,
     step: &ParsedPlannerStep,
@@ -98,6 +99,7 @@ pub fn apply_planner_step(
     if !is_after_baseline {
         if ctx > 0 {
             state.prev_ctx = Some(ctx);
+            state.last_output_tokens = step.output_tokens;
         }
         return;
     }
@@ -112,6 +114,7 @@ pub fn apply_planner_step(
             state.spent_tokens = state.spent_tokens.saturating_add(step.output_tokens);
         }
         state.prev_ctx = Some(ctx);
+        state.last_output_tokens = step.output_tokens;
     } else {
         state.spent_tokens = state.spent_tokens.saturating_add(step.output_tokens);
     }
@@ -122,6 +125,8 @@ pub fn apply_planner_step(
 pub struct AdvanceOutcome {
     /// Whether scanning stopped before EOF due to an unterminated trailing line (missing `\n`).
     pub hit_partial_line: bool,
+    /// Whether the transcript path changed or the file shrank/truncated below the saved offset.
+    pub transcript_reset: bool,
 }
 
 /// Incrementally advances `state` by reading newly appended `\n`-terminated lines from
@@ -144,8 +149,8 @@ pub fn advance_from_transcript(
     let path_str = transcript_path.to_string_lossy();
     let effective_baseline = latest_note_mtime_nanos.max(state.last_reminded_at_nanos);
 
-    let needs_full_rescan = state.transcript_path != path_str
-        || file_len < state.transcript_offset
+    let transcript_reset = state.transcript_path != path_str || file_len < state.transcript_offset;
+    let needs_full_rescan = transcript_reset
         || effective_baseline < state.baseline_ts_nanos
         || (effective_baseline > state.baseline_ts_nanos
             && effective_baseline < state.last_processed_ts_nanos);
@@ -155,6 +160,7 @@ pub fn advance_from_transcript(
         state.transcript_offset = 0;
         state.last_processed_ts_nanos = None;
         state.prev_ctx = None;
+        state.last_output_tokens = 0;
         state.spent_tokens = 0;
         state.baseline_offset = None;
         state.baseline_ts_nanos = effective_baseline;
@@ -214,7 +220,10 @@ pub fn advance_from_transcript(
         state.last_seen_note_mtime_nanos = latest_note_mtime_nanos;
     }
 
-    Ok(AdvanceOutcome { hit_partial_line })
+    Ok(AdvanceOutcome {
+        hit_partial_line,
+        transcript_reset,
+    })
 }
 
 #[cfg(test)]
@@ -1212,6 +1221,15 @@ mod tests {
                     "seed={seed} step={step_idx}: prev_ctx mismatch"
                 );
                 assert_eq!(
+                    inc_state.last_output_tokens, fresh_state.last_output_tokens,
+                    "seed={seed} step={step_idx}: last_output_tokens mismatch"
+                );
+                assert_eq!(
+                    inc_state.estimated_next_ctx(),
+                    fresh_state.estimated_next_ctx(),
+                    "seed={seed} step={step_idx}: estimated_next_ctx mismatch"
+                );
+                assert_eq!(
                     inc_state.transcript_offset, fresh_state.transcript_offset,
                     "seed={seed} step={step_idx}: transcript_offset mismatch"
                 );
@@ -1260,6 +1278,15 @@ mod tests {
                     assert_eq!(
                         inc_state.prev_ctx, post_reminder_fresh.prev_ctx,
                         "seed={seed} step={step_idx}: post-reminder prev_ctx mismatch"
+                    );
+                    assert_eq!(
+                        inc_state.last_output_tokens, post_reminder_fresh.last_output_tokens,
+                        "seed={seed} step={step_idx}: post-reminder last_output_tokens mismatch"
+                    );
+                    assert_eq!(
+                        inc_state.estimated_next_ctx(),
+                        post_reminder_fresh.estimated_next_ctx(),
+                        "seed={seed} step={step_idx}: post-reminder estimated_next_ctx mismatch"
                     );
                 }
             }
@@ -1384,5 +1411,231 @@ mod tests {
         .unwrap();
         assert_eq!(state.spent_tokens, 26_000 + 20_000 + 500);
         assert_eq!(state.prev_ctx, Some(160_000));
+    }
+
+    #[test]
+    fn tracks_last_output_tokens_across_baseline_zero_ctx_compaction_and_full_rescan() {
+        // Pre-baseline and post-baseline ctx > 0 steps update last_output_tokens;
+        // ctx == 0 steps preserve it; compaction drops update it.
+        let mut state = ConversationState::fresh("out-track", "/t.jsonl");
+        state.baseline_ts_nanos = Some(ts("2026-12-12T10:00:10Z"));
+
+        // Pre-baseline ctx > 0 updates prev_ctx and last_output_tokens.
+        apply_planner_step(
+            &mut state,
+            &ParsedPlannerStep {
+                created_at_nanos: ts("2026-12-12T10:00:05Z"),
+                input_tokens: 40_000,
+                cache_read_tokens: 0,
+                output_tokens: 1_200,
+            },
+            0,
+        );
+        assert_eq!(state.prev_ctx, Some(40_000));
+        assert_eq!(state.last_output_tokens, 1_200);
+        assert_eq!(state.estimated_next_ctx(), Some(41_200));
+
+        // Pre-baseline ctx == 0 preserves both prev_ctx and last_output_tokens.
+        apply_planner_step(
+            &mut state,
+            &ParsedPlannerStep {
+                created_at_nanos: ts("2026-12-12T10:00:08Z"),
+                input_tokens: 0,
+                cache_read_tokens: 0,
+                output_tokens: 77,
+            },
+            100,
+        );
+        assert_eq!(state.prev_ctx, Some(40_000));
+        assert_eq!(state.last_output_tokens, 1_200);
+        assert_eq!(state.spent_tokens, 0);
+
+        // Post-baseline ctx > 0 updates last_output_tokens.
+        apply_planner_step(
+            &mut state,
+            &ParsedPlannerStep {
+                created_at_nanos: ts("2026-12-12T10:00:15Z"),
+                input_tokens: 10_000,
+                cache_read_tokens: 40_000,
+                output_tokens: 2_400,
+            },
+            200,
+        );
+        assert_eq!(state.prev_ctx, Some(50_000));
+        assert_eq!(state.last_output_tokens, 2_400);
+        assert_eq!(state.estimated_next_ctx(), Some(52_400));
+
+        // Post-baseline ctx == 0 (errored/canceled) adds output_tokens to spent_tokens
+        // but leaves prev_ctx and last_output_tokens unchanged.
+        apply_planner_step(
+            &mut state,
+            &ParsedPlannerStep {
+                created_at_nanos: ts("2026-12-12T10:00:16Z"),
+                input_tokens: 0,
+                cache_read_tokens: 0,
+                output_tokens: 50,
+            },
+            300,
+        );
+        assert_eq!(state.prev_ctx, Some(50_000));
+        assert_eq!(state.last_output_tokens, 2_400);
+        assert_eq!(state.spent_tokens, 10_000 + 2_400 + 50);
+
+        // Compaction drop (ctx shrinks from 50k to 18k) updates both prev_ctx and last_output_tokens.
+        apply_planner_step(
+            &mut state,
+            &ParsedPlannerStep {
+                created_at_nanos: ts("2026-12-12T10:00:20Z"),
+                input_tokens: 18_000,
+                cache_read_tokens: 0,
+                output_tokens: 650,
+            },
+            400,
+        );
+        assert_eq!(state.prev_ctx, Some(18_000));
+        assert_eq!(state.last_output_tokens, 650);
+        assert_eq!(state.estimated_next_ctx(), Some(18_650));
+
+        // Full rescan resets last_output_tokens to 0 when the rewound transcript has no ctx > 0 steps.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let transcript = tmp.path().join("rescan.jsonl");
+        let initial = format!(
+            "{}\n{}\n",
+            planner_line("2026-12-12T10:00:01Z", 100_000, 0, 3_500),
+            planner_line("2026-12-12T10:00:05Z", 120_000, 0, 4_200),
+        );
+        std::fs::write(&transcript, &initial).unwrap();
+
+        let mut file_state = ConversationState::fresh("rescan-out", transcript.to_string_lossy());
+        advance_from_transcript(
+            &mut file_state,
+            &transcript,
+            None,
+            ts("2026-12-12T10:00:06Z"),
+        )
+        .unwrap();
+        assert_eq!(file_state.last_output_tokens, 4_200);
+        assert_eq!(file_state.estimated_next_ctx(), Some(124_200));
+
+        // Truncate to a file containing only a ctx == 0 step: full rescan must clear last_output_tokens.
+        let zero_ctx_only = format!("{}\n", planner_line("2026-12-12T10:00:07Z", 0, 0, 99));
+        std::fs::write(&transcript, &zero_ctx_only).unwrap();
+        let outcome = advance_from_transcript(
+            &mut file_state,
+            &transcript,
+            None,
+            ts("2026-12-12T10:00:08Z"),
+        )
+        .unwrap();
+        assert!(outcome.transcript_reset);
+        assert_eq!(file_state.prev_ctx, None);
+        assert_eq!(file_state.last_output_tokens, 0);
+        assert_eq!(file_state.estimated_next_ctx(), None);
+        assert_eq!(file_state.spent_tokens, 99);
+    }
+
+    #[test]
+    fn transcript_reset_flag_distinguishes_transcript_resets_from_baseline_rescans_and_preserves_urgent_state() {
+        use super::super::state::UrgentCycleState;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let transcript_a = tmp.path().join("a.jsonl");
+        let transcript_b = tmp.path().join("b.jsonl");
+
+        let t1 = ts("2026-12-12T10:00:10Z");
+        let t2 = ts("2026-12-12T10:00:20Z");
+        let lines = format!(
+            "{}\n{}\n{}\n",
+            planner_line("2026-12-12T10:00:05Z", 100_000, 0, 500),
+            planner_line("2026-12-12T10:00:15Z", 200_000, 0, 600),
+            planner_line("2026-12-12T10:00:25Z", 300_000, 0, 700),
+        );
+        std::fs::write(&transcript_a, &lines).unwrap();
+
+        let mut state = ConversationState::fresh("reset-flag", transcript_a.to_string_lossy());
+        state.urgent_state = UrgentCycleState::Active {
+            baseline_note_mtime_nanos: Some(t1),
+        };
+
+        // Normal initial scan on matching path: not a transcript reset.
+        let out_initial = advance_from_transcript(
+            &mut state,
+            &transcript_a,
+            Some(t2),
+            ts("2026-12-12T10:00:30Z"),
+        )
+        .unwrap();
+        assert!(!out_initial.transcript_reset);
+        assert_eq!(
+            state.urgent_state,
+            UrgentCycleState::Active {
+                baseline_note_mtime_nanos: Some(t1),
+            }
+        );
+
+        // Note deletion / mtime regression (t2 -> t1) triggers full rescan, but transcript_reset is false.
+        let out_note_del = advance_from_transcript(
+            &mut state,
+            &transcript_a,
+            Some(t1),
+            ts("2026-12-12T10:00:31Z"),
+        )
+        .unwrap();
+        assert!(!out_note_del.transcript_reset);
+        assert_eq!(state.last_output_tokens, 700);
+        assert_eq!(
+            state.urgent_state,
+            UrgentCycleState::Active {
+                baseline_note_mtime_nanos: Some(t1),
+            }
+        );
+
+        // Older-than-processed note baseline rescan (t1 -> t_mid where t_mid < last_processed 10:00:25Z):
+        // triggers full rescan, but transcript_reset is false.
+        let t_mid = ts("2026-12-12T10:00:18Z");
+        let out_older_note = advance_from_transcript(
+            &mut state,
+            &transcript_a,
+            Some(t_mid),
+            ts("2026-12-12T10:00:32Z"),
+        )
+        .unwrap();
+        assert!(!out_older_note.transcript_reset);
+        assert_eq!(state.last_output_tokens, 700);
+        assert_eq!(
+            state.urgent_state,
+            UrgentCycleState::Active {
+                baseline_note_mtime_nanos: Some(t1),
+            }
+        );
+
+        // Truncating transcript_a sets transcript_reset = true (while still leaving urgent_state untouched).
+        state.urgent_state = UrgentCycleState::Flushed;
+        let shorter = format!("{}\n", planner_line("2026-12-12T10:00:05Z", 50_000, 0, 250));
+        std::fs::write(&transcript_a, &shorter).unwrap();
+        let out_trunc = advance_from_transcript(
+            &mut state,
+            &transcript_a,
+            Some(t_mid),
+            ts("2026-12-12T10:00:33Z"),
+        )
+        .unwrap();
+        assert!(out_trunc.transcript_reset);
+        assert_eq!(state.last_output_tokens, 250);
+        assert_eq!(state.urgent_state, UrgentCycleState::Flushed);
+
+        // Switching transcript_path sets transcript_reset = true (even if new file is longer)
+        // and leaves urgent_state untouched.
+        std::fs::write(&transcript_b, &lines).unwrap();
+        let out_path_change = advance_from_transcript(
+            &mut state,
+            &transcript_b,
+            Some(t_mid),
+            ts("2026-12-12T10:00:34Z"),
+        )
+        .unwrap();
+        assert!(out_path_change.transcript_reset);
+        assert_eq!(state.last_output_tokens, 700);
+        assert_eq!(state.urgent_state, UrgentCycleState::Flushed);
     }
 }

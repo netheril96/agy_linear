@@ -10,9 +10,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum UrgentCycleState {
+    #[default]
+    Armed,
+    Active {
+        baseline_note_mtime_nanos: Option<i64>,
+    },
+    Flushed,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationState {
@@ -26,7 +36,9 @@ pub struct ConversationState {
     pub last_seen_note_mtime_nanos: Option<i64>,
     pub last_reminded_at_nanos: Option<i64>,
     pub prev_ctx: Option<u64>,
+    pub last_output_tokens: u64,
     pub spent_tokens: u64,
+    pub urgent_state: UrgentCycleState,
 }
 
 impl ConversationState {
@@ -45,8 +57,17 @@ impl ConversationState {
             last_seen_note_mtime_nanos: None,
             last_reminded_at_nanos: None,
             prev_ctx: None,
+            last_output_tokens: 0,
             spent_tokens: 0,
+            urgent_state: UrgentCycleState::Armed,
         }
+    }
+
+    /// Estimates the upcoming prompt context size (`prev_ctx + last_output_tokens`),
+    /// saturating on overflow and returning `None` until a non-zero context step is observed.
+    pub fn estimated_next_ctx(&self) -> Option<u64> {
+        self.prev_ctx
+            .map(|ctx| ctx.saturating_add(self.last_output_tokens))
     }
 }
 
@@ -478,7 +499,11 @@ mod tests {
             last_seen_note_mtime_nanos: Some(1_700_000_005_000_000_000),
             last_reminded_at_nanos: Some(1_700_000_002_000_000_000),
             prev_ctx: Some(120_000),
+            last_output_tokens: 1_250,
             spent_tokens: 18_500,
+            urgent_state: UrgentCycleState::Active {
+                baseline_note_mtime_nanos: Some(1_700_000_005_000_000_000),
+            },
         };
         save_state_atomic(&path, &populated).unwrap();
         assert_eq!(load_state(&path), Some(populated));
@@ -489,6 +514,110 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["conv-1.cbor".to_owned()]);
+    }
+
+    #[test]
+    fn cbor_round_trips_all_urgent_cycle_state_variants_and_last_output_tokens() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = resolve_state_file_path(tmp.path(), "urgent-variants");
+
+        let cases = [
+            (UrgentCycleState::Armed, 0_u64),
+            (
+                UrgentCycleState::Active {
+                    baseline_note_mtime_nanos: Some(1_700_000_005_000_000_000),
+                },
+                4_321_u64,
+            ),
+            (
+                UrgentCycleState::Active {
+                    baseline_note_mtime_nanos: None,
+                },
+                u64::MAX,
+            ),
+            (UrgentCycleState::Flushed, 987_u64),
+        ];
+
+        for (urgent_state, last_output_tokens) in cases {
+            let mut state = ConversationState::fresh("urgent-variants", "/logs/t.jsonl");
+            state.prev_ctx = Some(485_000);
+            state.last_output_tokens = last_output_tokens;
+            state.urgent_state = urgent_state;
+
+            save_state_atomic(&path, &state).unwrap();
+            let loaded = load_state(&path).unwrap();
+            assert_eq!(loaded, state);
+            assert_eq!(loaded.urgent_state, urgent_state);
+            assert_eq!(loaded.last_output_tokens, last_output_tokens);
+        }
+    }
+
+    #[test]
+    fn estimated_next_ctx_handles_none_exact_sum_and_saturation() {
+        let mut state = ConversationState::fresh("est", "/logs/t.jsonl");
+        assert_eq!(state.estimated_next_ctx(), None);
+
+        // Even with non-zero last_output_tokens, None prev_ctx yields None.
+        state.last_output_tokens = 2_500;
+        assert_eq!(state.estimated_next_ctx(), None);
+
+        // Exact sum.
+        state.prev_ctx = Some(488_000);
+        state.last_output_tokens = 2_001;
+        assert_eq!(state.estimated_next_ctx(), Some(490_001));
+
+        // Zero output tokens.
+        state.last_output_tokens = 0;
+        assert_eq!(state.estimated_next_ctx(), Some(488_000));
+
+        // Overflow saturates cleanly at u64::MAX.
+        state.prev_ctx = Some(u64::MAX - 10);
+        state.last_output_tokens = 50;
+        assert_eq!(state.estimated_next_ctx(), Some(u64::MAX));
+
+        state.prev_ctx = Some(u64::MAX);
+        state.last_output_tokens = u64::MAX;
+        assert_eq!(state.estimated_next_ctx(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn load_state_rejects_genuine_v1_cbor_without_v2_fields() {
+        #[derive(Serialize)]
+        struct ConversationStateV1 {
+            version: u32,
+            conversation_id: String,
+            transcript_path: String,
+            transcript_offset: u64,
+            last_processed_ts_nanos: Option<i64>,
+            baseline_ts_nanos: Option<i64>,
+            baseline_offset: Option<u64>,
+            last_seen_note_mtime_nanos: Option<i64>,
+            last_reminded_at_nanos: Option<i64>,
+            prev_ctx: Option<u64>,
+            spent_tokens: u64,
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let v1_path = resolve_state_file_path(tmp.path(), "legacy-v1");
+        let legacy = ConversationStateV1 {
+            version: 1,
+            conversation_id: "legacy-v1".to_owned(),
+            transcript_path: "/logs/transcript.jsonl".to_owned(),
+            transcript_offset: 4_096,
+            last_processed_ts_nanos: Some(1_700_000_010_000_000_000),
+            baseline_ts_nanos: Some(1_700_000_005_000_000_000),
+            baseline_offset: Some(2_048),
+            last_seen_note_mtime_nanos: Some(1_700_000_005_000_000_000),
+            last_reminded_at_nanos: Some(1_700_000_002_000_000_000),
+            prev_ctx: Some(120_000),
+            spent_tokens: 18_500,
+        };
+
+        let mut file = File::create(&v1_path).unwrap();
+        ciborium::into_writer(&legacy, &mut file).unwrap();
+        file.flush().unwrap();
+
+        assert_eq!(load_state(&v1_path), None);
     }
 
     #[test]
