@@ -39,6 +39,7 @@ fn run_notes_reminder(
 ) -> io::Result<()> {
     let config = Config {
         threshold: args.threshold,
+        urgent: None,
         state_dir_override: args.state_dir.clone(),
     };
     let output = run_from_reader(input, &config);
