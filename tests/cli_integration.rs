@@ -5,7 +5,10 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rsy_linear::notes_reminder::{REMINDER_MESSAGE, state};
+use rsy_linear::notes_reminder::{
+    REMINDER_MESSAGE, URGENT_REMINDER_MESSAGE,
+    state::{self, UrgentCycleState},
+};
 use tempfile::TempDir;
 
 const BIN_PATH: &str = env!("CARGO_BIN_EXE_rsy-linear");
@@ -302,6 +305,185 @@ fn fails_open_on_empty_invalid_json_and_missing_transcript() {
     let missing_out = run_bin(&args, &missing_payload, &[], None);
     assert!(missing_out.status.success());
     assert_eq!(String::from_utf8(missing_out.stdout).unwrap().trim(), "{}");
+}
+
+#[test]
+fn urgent_flags_fail_fast_on_zero_values_and_orphan_interval() {
+    let invalid_cases: &[&[&str]] = &[
+        &["notes-reminder", "--urgent-ctx", "0"],
+        &[
+            "notes-reminder",
+            "--urgent-ctx",
+            "490000",
+            "--urgent-interval",
+            "0",
+        ],
+        &["notes-reminder", "--urgent-interval", "5000"],
+    ];
+
+    for args in invalid_cases {
+        let out = run_bin(args, b"{}", &[], None);
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for args {args:?}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "expected empty stdout for failed parse {args:?}, got: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            !out.stderr.is_empty(),
+            "expected diagnostic stderr for failed parse {args:?}"
+        );
+    }
+}
+
+#[test]
+fn urgent_ctx_full_lifecycle_via_compiled_binary() {
+    let tmp = TempDir::new().unwrap();
+    let plugin_data = tmp.path().join("plugin_data");
+    let artifacts = tmp.path().join("artifacts");
+    fs::create_dir_all(&artifacts).unwrap();
+    let transcript = tmp.path().join("transcript.jsonl");
+    let plugin_data_str = plugin_data.to_string_lossy().into_owned();
+    let cbor_path = plugin_data
+        .join("notes-reminder")
+        .join("cli-urgent-lifecycle.cbor");
+
+    let args = [
+        "notes-reminder",
+        "--threshold",
+        "40000",
+        "--urgent-ctx",
+        "490000",
+        "--urgent-interval",
+        "5000",
+    ];
+    let payload = hook_payload("cli-urgent-lifecycle", &transcript, &artifacts);
+
+    let expected_urgent = serde_json::json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": URGENT_REMINDER_MESSAGE
+                }
+            }
+        ]
+    });
+    let expected_regular = serde_json::json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": REMINDER_MESSAGE
+                }
+            }
+        ]
+    });
+
+    // 1. Cross 490k -> urgent reminder fires and enters Active.
+    append_planner_step(&transcript, "2026-01-01T10:00:01Z", 490_500, 0, 500);
+    let out1 = run_bin(&args, &payload, &[("PLUGIN_DATA", &plugin_data_str)], None);
+    assert!(out1.status.success());
+    let parsed1: serde_json::Value =
+        serde_json::from_str(String::from_utf8(out1.stdout).unwrap().trim()).unwrap();
+    assert_eq!(parsed1, expected_urgent);
+    let state1 = state::load_state(&cbor_path).unwrap();
+    assert_eq!(
+        state1.urgent_state,
+        UrgentCycleState::Active {
+            baseline_note_mtime_nanos: None,
+        }
+    );
+    assert_eq!(state1.spent_tokens, 0);
+
+    // 2. +4k while Active (<= 5k urgent_interval) -> {}.
+    append_planner_step(&transcript, "2026-01-01T10:00:05Z", 3_500, 490_500, 500);
+    let out2 = run_bin(&args, &payload, &[("PLUGIN_DATA", &plugin_data_str)], None);
+    assert!(out2.status.success());
+    assert_eq!(String::from_utf8(out2.stdout).unwrap().trim(), "{}");
+    assert_eq!(state::load_state(&cbor_path).unwrap().spent_tokens, 4_000);
+
+    // 3. +6k more (total 10k > 5k urgent_interval) -> urgent re-fires.
+    append_planner_step(&transcript, "2026-01-01T10:00:10Z", 5_500, 494_000, 500);
+    let out3 = run_bin(&args, &payload, &[("PLUGIN_DATA", &plugin_data_str)], None);
+    assert!(out3.status.success());
+    let parsed3: serde_json::Value =
+        serde_json::from_str(String::from_utf8(out3.stdout).unwrap().trim()).unwrap();
+    assert_eq!(parsed3, expected_urgent);
+    assert_eq!(state::load_state(&cbor_path).unwrap().spent_tokens, 0);
+
+    // 4. Flush *.notes.md with 2-second-aligned mtime strictly after last_reminded_at_nanos -> Flushed.
+    let reminded_nanos = state::load_state(&cbor_path)
+        .unwrap()
+        .last_reminded_at_nanos
+        .unwrap();
+    let reminded_secs = (reminded_nanos / 1_000_000_000) as u64;
+    let note_mtime_secs = ((reminded_secs / 2) + 1) * 2;
+    let note_time = UNIX_EPOCH + Duration::from_secs(note_mtime_secs);
+    let expected_note_nanos = (note_mtime_secs as i64) * 1_000_000_000;
+
+    let note_path = artifacts.join("urgent.notes.md");
+    let mut note_file = File::create(&note_path).unwrap();
+    note_file.write_all(b"- flushed before compaction\n").unwrap();
+    note_file.set_modified(note_time).unwrap();
+    drop(note_file);
+
+    let target_now = note_time + Duration::from_millis(50);
+    if let Ok(wait) = target_now.duration_since(SystemTime::now()) {
+        thread::sleep(wait);
+    }
+
+    let out4 = run_bin(&args, &payload, &[("PLUGIN_DATA", &plugin_data_str)], None);
+    assert!(out4.status.success());
+    assert_eq!(String::from_utf8(out4.stdout).unwrap().trim(), "{}");
+    let state4 = state::load_state(&cbor_path).unwrap();
+    assert_eq!(state4.urgent_state, UrgentCycleState::Flushed);
+    assert_eq!(state4.spent_tokens, 0);
+
+    // 5. +10k while Flushed (> 5k urgent_interval, <= 40k regular) -> {} (urgent stood down).
+    append_planner_step(&transcript, "2026-01-01T10:00:15Z", 9_500, 499_500, 500);
+    let out5 = run_bin(&args, &payload, &[("PLUGIN_DATA", &plugin_data_str)], None);
+    assert!(out5.status.success());
+    assert_eq!(String::from_utf8(out5.stdout).unwrap().trim(), "{}");
+    let state5 = state::load_state(&cbor_path).unwrap();
+    assert_eq!(state5.urgent_state, UrgentCycleState::Flushed);
+    assert_eq!(state5.spent_tokens, 10_000);
+
+    // 6. +35k more while still > 490k (total 45k > 40k regular) -> regular reminder fires in Flushed.
+    append_planner_step(&transcript, "2026-01-01T10:00:20Z", 34_500, 509_000, 500);
+    let out6 = run_bin(&args, &payload, &[("PLUGIN_DATA", &plugin_data_str)], None);
+    assert!(out6.status.success());
+    let parsed6: serde_json::Value =
+        serde_json::from_str(String::from_utf8(out6.stdout).unwrap().trim()).unwrap();
+    assert_eq!(parsed6, expected_regular);
+    let state6 = state::load_state(&cbor_path).unwrap();
+    assert_eq!(state6.urgent_state, UrgentCycleState::Flushed);
+    assert_eq!(state6.spent_tokens, 0);
+
+    // 7. Compaction drop to 40k -> {} and re-arms to Armed.
+    append_planner_step(&transcript, "2026-01-01T10:00:25Z", 40_000, 0, 500);
+    let out7 = run_bin(&args, &payload, &[("PLUGIN_DATA", &plugin_data_str)], None);
+    assert!(out7.status.success());
+    assert_eq!(String::from_utf8(out7.stdout).unwrap().trim(), "{}");
+    assert_eq!(
+        state::load_state(&cbor_path).unwrap().urgent_state,
+        UrgentCycleState::Armed
+    );
+
+    // 8. Cross 490k again -> urgent reminder fires again for the new compaction cycle.
+    append_planner_step(&transcript, "2026-01-01T10:00:30Z", 491_000, 0, 500);
+    let out8 = run_bin(&args, &payload, &[("PLUGIN_DATA", &plugin_data_str)], None);
+    assert!(out8.status.success());
+    let parsed8: serde_json::Value =
+        serde_json::from_str(String::from_utf8(out8.stdout).unwrap().trim()).unwrap();
+    assert_eq!(parsed8, expected_urgent);
+    assert_eq!(
+        state::load_state(&cbor_path).unwrap().urgent_state,
+        UrgentCycleState::Active {
+            baseline_note_mtime_nanos: Some(expected_note_nanos),
+        }
+    );
 }
 
 fn read_utf8_no_bom(path: &Path) -> String {
