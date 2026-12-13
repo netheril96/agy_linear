@@ -639,7 +639,10 @@ fn agent_definition_and_scoped_hooks_json_are_valid() {
         "PreInvocation entry must be flat (no matcher/hooks wrapper)"
     );
     assert_eq!(entry.get("type").and_then(|v| v.as_str()), Some("command"));
-    assert_eq!(entry.get("command").and_then(|v| v.as_str()), Some("cd . && \"../../bin/rsy-linear\" notes-reminder --threshold 40000"));
+    assert_eq!(
+        entry.get("command").and_then(|v| v.as_str()),
+        Some("cd . && \"../../bin/rsy-linear\" notes-reminder --threshold 40000 --urgent-ctx 490000")
+    );
     assert_eq!(entry.get("timeout").and_then(|v| v.as_u64()), Some(10));
 }
 
@@ -791,6 +794,10 @@ fn shell_hook_execution_succeeds_from_spaced_plugin_and_data_paths() {
     append_planner_step(&transcript, "2026-01-01T10:00:01Z", 20_000, 0, 500);
     append_planner_step(&transcript, "2026-01-01T10:00:10Z", 42_000, 20_000, 500);
 
+    // Urgent (> 490,000 estimated context tokens) transcript.
+    let urgent_transcript = transcript_dir.join("urgent transcript.jsonl");
+    append_planner_step(&urgent_transcript, "2026-01-01T10:00:01Z", 490_500, 0, 500);
+
     #[cfg(windows)]
     let modes = [
         ("cmd-raw", ShellMode::CmdRaw),
@@ -852,6 +859,77 @@ fn shell_hook_execution_succeeds_from_spaced_plugin_and_data_paths() {
             String::from_utf8(out2.stdout).unwrap().trim(),
             "{}",
             "{label}: second invocation should be debounced"
+        );
+
+        // Urgent (> 490k) shell invocation triggers URGENT_REMINDER_MESSAGE via staged hooks.json.
+        let urgent_conv_id = format!("shell-e2e-urgent-{label}");
+        let urgent_payload = hook_payload(&urgent_conv_id, &urgent_transcript, &artifacts);
+        let urgent_out1 = run_shell_hook(
+            mode,
+            command_str,
+            &staged_agent_dir,
+            &plugin_data,
+            &urgent_payload,
+        );
+        assert!(
+            urgent_out1.status.success(),
+            "{label}: urgent shell hook failed (status={:?}): stderr={}",
+            urgent_out1.status.code(),
+            String::from_utf8_lossy(&urgent_out1.stderr)
+        );
+        let urgent_stdout1 = String::from_utf8(urgent_out1.stdout).unwrap();
+        let urgent_parsed1: serde_json::Value =
+            serde_json::from_str(urgent_stdout1.trim()).unwrap();
+        assert_eq!(
+            urgent_parsed1,
+            serde_json::json!({
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": URGENT_REMINDER_MESSAGE
+                        }
+                    }
+                ]
+            }),
+            "{label}: unexpected urgent shell hook output"
+        );
+
+        let urgent_cbor_path = plugin_data
+            .join("notes-reminder")
+            .join(format!("{urgent_conv_id}.cbor"));
+        assert!(
+            urgent_cbor_path.is_file(),
+            "{label}: expected urgent CBOR state file at {}",
+            urgent_cbor_path.display()
+        );
+        let urgent_persisted = state::load_state(&urgent_cbor_path).unwrap();
+        assert_eq!(urgent_persisted.conversation_id, urgent_conv_id);
+        assert_eq!(urgent_persisted.spent_tokens, 0);
+        assert_eq!(
+            urgent_persisted.urgent_state,
+            UrgentCycleState::Active {
+                baseline_note_mtime_nanos: None,
+            }
+        );
+
+        // Second urgent invocation with unchanged transcript is debounced -> {}.
+        let urgent_out2 = run_shell_hook(
+            mode,
+            command_str,
+            &staged_agent_dir,
+            &plugin_data,
+            &urgent_payload,
+        );
+        assert!(
+            urgent_out2.status.success(),
+            "{label}: second urgent shell hook failed (status={:?}): stderr={}",
+            urgent_out2.status.code(),
+            String::from_utf8_lossy(&urgent_out2.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(urgent_out2.stdout).unwrap().trim(),
+            "{}",
+            "{label}: second urgent invocation should be debounced"
         );
     }
 }
